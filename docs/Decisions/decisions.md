@@ -1,7 +1,6 @@
 # 0001 — Why movements are rows, not columns
 
-**Status:** decided
-**Date:** July 2026
+
 **Applies to:** `transfers` / `entries` schema
 
 ## The decision
