@@ -105,3 +105,121 @@ leaves one place and arrives at another, so the smallest honest record of a
 movement is two rows. The actual rule is that a transfer's entries sum to zero,
 which permits three legs, or five. Double-entry is just the two-leg case. The
 technique is documented back to 1494.
+
+---
+
+# 0002 — Why the database generates the timestamp
+
+**Applies to:** `transfers.created_at`, `transfers.response_body`, `InsertTransfer`
+
+## The decision
+
+`created_at` is `TIMESTAMPTZ NOT NULL DEFAULT now()`. Postgres generates it.
+Go never computes a time; it reads one back:
+
+```sql
+INSERT INTO transfers (...) VALUES (...) RETURNING id, created_at
+```
+
+The same is true of `id` — `GENERATED ALWAYS AS IDENTITY` means the application
+*cannot* supply one even by accident.
+
+## The alternative I considered
+
+Mint both in Go. A UUID or ULID for the id, `time.Now()` for the timestamp.
+The whole response body is then computable before the insert, and the whole
+thing is one statement with no `RETURNING` clause. Stripe and most modern
+services work roughly this way, so it isn't a fringe choice.
+
+## Why I didn't
+
+The id half of that is fine. The timestamp half hands the clock to the
+application server, and *which* clock becomes a real question the moment there
+is more than one.
+
+Machine clocks drift — a crystal oscillator ticking slightly fast loses seconds
+a day. NTP corrects for it by asking a time server and adjusting, but it can
+only ever be approximately right: you cannot measure network delay exactly, so
+you cannot correct exactly. Typical accuracy is single-digit milliseconds, not
+zero.
+
+So two application servers, both correctly synced, can still disagree by a few
+milliseconds. A transfer that genuinely happened second can carry an earlier
+timestamp than one that happened first, and `ORDER BY created_at` silently
+returns the wrong order. It's rare, it only bites for events close together in
+time — which is to say, it bites under load, and nowhere else.
+
+`DEFAULT now()` sidesteps this entirely. Not because the database's clock is
+*correct*, but because it's *single*. Ordering needs consistency, not accuracy.
+
+This project runs on one Postgres node by design, so the strong version is free.
+A system that had outgrown one database would have to make the other trade and
+document "timestamps are approximate, do not order by them."
+
+A detail worth knowing: `now()` in Postgres returns *transaction* start time,
+not statement time. Every row written inside one transaction gets an identical
+timestamp. For a ledger that's correct — the legs of one transfer happened
+atomically, so they should be indistinguishable in time.
+
+## What it costs: the response body can't be built first
+
+The stored response body contains `id` and `created_at`. Neither exists until
+the row does. But `response_body` is `NOT NULL`, so the insert needs *something*
+in that column.
+
+Three ways out:
+
+**Generate the values in Go after all.** Rejected above.
+
+**Make `response_body` nullable.** This gives away a real guarantee. `NOT NULL`
+currently means *every transfer row has a replayable response*. Allow NULL and a
+retry could find a row with nothing to replay, and the rule moves from the
+database into my head.
+
+**Insert a placeholder, then UPDATE the same row in the same transaction.**
+Chosen.
+
+```
+BEGIN
+  INSERT INTO transfers (... response_body = '') RETURNING id, created_at
+  -- build the JSON in Go from those values
+  UPDATE transfers SET response_body = $1 WHERE id = $2
+  INSERT INTO entries ...
+COMMIT
+```
+
+The `''` is not a lie the way it was before this change. It exists for the few
+microseconds between two statements in a transaction that has not committed.
+Nothing outside can observe it: a concurrent reader sees either no row at all
+or the row with its body filled in. There is no moment in the committed history
+of the database where a transfer has an empty response body.
+
+The `UPDATE` is close to free — same row, same transaction, already locked and
+already in memory.
+
+
+## Why not rebuild the JSON on replay instead of storing it
+
+Tempting — no second write, no placeholder, no constraint problem. The response
+could be reconstructed from the columns on demand.
+
+It fails across deploys. Add a field to the response, and a client retrying a
+transfer from last week gets a response that differs from the one it originally
+received. Storing the literal bytes is what makes it a *replay* rather than a
+*re-render*.
+
+That is also why the column is `TEXT` and not `jsonb`. `jsonb` parses the JSON
+and stores its meaning — whitespace discarded, keys reordered. Excellent for
+querying, wrong for a guarantee expressed in bytes.
+
+## Does the UPDATE violate the append-only rule?
+
+No, and the distinction matters.
+
+`entries` is the money. It is append-only because a movement that occurred
+cannot un-occur; corrections are new reversing rows, never edits. That rule is
+enforced by trigger (migration 0002), not by discipline.
+
+`transfers` is metadata about a request. Updating `response_body` once, before
+commit, rewrites no visible history, because there is no visible history yet.
+The trigger goes on `entries` only.
