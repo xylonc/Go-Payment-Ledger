@@ -3,7 +3,11 @@ package ledger
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 type Entry struct {
@@ -19,23 +23,39 @@ type transferResponse struct {
 	CreatedAt time.Time `json:"created_at"`
 }
 
-func InsertTransfer(db *sql.DB, idempotencyKey string, currency string, amount int64, entries []Entry) (int64, error) {
+func InsertTransfer(db *sql.DB, idempotencyKey string, currency string, amount int64, entries []Entry) (string, error) {
 	tx, err := db.Begin()
 	if err != nil {
-		return 0, err
+		return "", fmt.Errorf("begin transaction: %w", err)
 	}
 	defer tx.Rollback()
+
 	var id int64
 	var createdAt time.Time
 	err = tx.QueryRow(`
-		INSERT INTO transfers(idempotency_key , currency , amount , status , response_body)
-		VALUES($1 , $2 , $3 , 'succeeded' , '')
-		RETURNING id , created_at`,
+		INSERT INTO transfers (idempotency_key, currency, amount, status, response_body)
+		VALUES ($1, $2, $3, 'succeeded', '')
+		RETURNING id, created_at`,
 		idempotencyKey, currency, amount,
 	).Scan(&id, &createdAt)
-	if err != nil {
-		return 0, err
+
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+		tx.Rollback()
+
+		var response string
+		if err := db.QueryRow(`
+			SELECT response_body FROM transfers WHERE idempotency_key = $1`,
+			idempotencyKey,
+		).Scan(&response); err != nil {
+			return "", fmt.Errorf("replay stored response for key %q: %w", idempotencyKey, err)
+		}
+		return response, nil
 	}
+	if err != nil {
+		return "", fmt.Errorf("insert transfer row: %w", err)
+	}
+
 	body := transferResponse{
 		ID:        id,
 		Status:    "succeeded",
@@ -46,29 +66,30 @@ func InsertTransfer(db *sql.DB, idempotencyKey string, currency string, amount i
 
 	b, err := json.Marshal(body)
 	if err != nil {
-		return 0, err
+		return "", fmt.Errorf("marshal transfer response: %w", err)
 	}
 	bodyJSON := string(b)
 
 	for _, entry := range entries {
-		_, err = tx.Exec(`
-			INSERT INTO entries (transfer_id , account_id , amount , currency)
-			VALUES ($1 , $2 , $3 , $4)`,
+		if _, err := tx.Exec(`
+			INSERT INTO entries (transfer_id, account_id, amount, currency)
+			VALUES ($1, $2, $3, $4)`,
 			id, entry.AccountID, entry.Amount, currency,
-		)
-		if err != nil {
-			return 0, err
+		); err != nil {
+			return "", fmt.Errorf("insert entry for account %d: %w", entry.AccountID, err)
 		}
 	}
-	_, err = tx.Exec(`
-	UPDATE transfers SET response_body = $1 WHERE id = $2`,
-		bodyJSON, id)
-	if err != nil {
-		return 0, err
+
+	if _, err := tx.Exec(`
+		UPDATE transfers SET response_body = $1 WHERE id = $2`,
+		bodyJSON, id,
+	); err != nil {
+		return "", fmt.Errorf("store response body for transfer %d: %w", id, err)
 	}
-	err = tx.Commit()
-	if err != nil {
-		return 0, err
+
+	if err := tx.Commit(); err != nil {
+		return "", fmt.Errorf("commit transfer %d: %w", id, err)
 	}
-	return id, nil
+
+	return bodyJSON, nil
 }

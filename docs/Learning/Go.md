@@ -812,3 +812,289 @@ Notes:
 - Short names for short scopes (`e`, `i`, `tx`); longer names for wider ones.
 - Acronyms stay capitalised **whole**: `ID` not `Id`, `AccountID` not
   `AccountId`, `URL` not `Url`, `HTTPServer` not `HttpServer`.
+
+  # Additions for `go.md`
+
+Append these sections and renumber the headings to continue from wherever the
+existing file leaves off.
+
+---
+
+## N. Multiple return values
+
+Go functions return several values, and for anything fallible the last one is an
+`error`:
+
+```go
+func InsertTransfer(...) (string, error)
+```
+
+The convention is strict and callers depend on it: **on failure, every other
+return value is its zero value.**
+
+```go
+return "", fmt.Errorf("begin transaction: %w", err)   // yes
+return "could not begin", err                          // no
+```
+
+The second version puts an English sentence in the slot reserved for the HTTP
+response body. If a caller ever ignored the error, a client would receive
+`could not begin` as their transfer receipt. Context about what went wrong
+belongs *in the error*, not beside it.
+
+Zero values: `""` for strings, `0` for numbers, `nil` for pointers, slices, maps
+and interfaces.
+
+---
+
+## N. Interfaces
+
+An interface is a contract: a list of method signatures. Any type with those
+methods satisfies it.
+
+`error` is the smallest useful one, and it is defined in the language as:
+
+```go
+type error interface {
+    Error() string
+}
+```
+
+One method. That is the entire contract.
+
+### Satisfaction is structural
+
+There is no `implements` keyword and no inheritance. `*pgconn.PgError` and
+`*net.OpError` are unrelated types that have never heard of each other. Each
+defines a method called `Error() string`, and that alone makes both of them
+usable as an `error`. Nobody declares the relationship; the compiler checks the
+shape.
+
+This is unlike Java or C++, where a class must name the interface it implements,
+or inherit from a base class.
+
+### `Error()` is a method, not a field
+
+Easy to misread. `err` does not *hold* a string. `Error()` is a function that
+builds one when called:
+
+```go
+func (e *PgError) Error() string {
+    return e.Severity + ": " + e.Message
+}
+```
+
+The struct underneath holds `Severity`, `Code`, `Message`, `Detail` as separate
+fields. `Error()` is one lossy *view* of that data — it glues two fields
+together and discards the rest. Which is exactly why the `Code` field is
+reachable even though it never appears in the message.
+
+### Concrete type vs interface type
+
+```go
+var p *pgconn.PgError = something   // concrete — the compiler knows the layout
+var e error = p                     // interface — the compiler knows only Error()
+```
+
+Go is **statically typed**: every variable's type is fixed at compile time and
+usage is checked before the program runs. So `e.Code` does not compile. The
+field exists in memory; the compiler refuses to reach it, because as far as it
+knows `e` might contain something with no `Code` field at all.
+
+Same situation as a `void *` in C. The bytes are there; you cannot dereference a
+member until you tell the compiler what the type really is.
+
+### An interface value is two words
+
+This is the mechanism behind everything above.
+
+```
+e  →  ┌──────────────────────┐
+      │ type:  *PgError      │   which type is actually in here
+      │ data:  0x7f3a20      │   where the struct lives
+      └──────────────────────┘
+```
+
+The `data` half is the `void *`. The `type` half is what C throws away and Go
+keeps.
+
+In C you would hand-build this:
+
+```c
+struct error_iface {
+    char *(*error_fn)(void *self);   /* which implementation to call */
+    void  *data;                     /* the struct itself */
+};
+```
+
+A function pointer plus a data pointer. Callers do `e.error_fn(e.data)` without
+knowing which kind they hold.
+
+### Why the tag has to exist
+
+Two types both define `Error()`, with different bodies. At:
+
+```go
+var err error = whatever()
+fmt.Println(err.Error())
+```
+
+the compiler cannot know which body to jump to — `whatever()` might return
+either, decided at runtime. So the address of the right function travels *with
+the value*. That is **dynamic dispatch**, the same thing `virtual` gives you in
+C++. Go has the dispatch without the class hierarchy.
+
+Concrete types need none of this: `var p *pgconn.PgError` has exactly one
+possible `Error()`, and the compiler hardcodes the jump.
+
+`errors.As` is a second, opportunistic use of information that had to be there
+anyway.
+
+---
+
+## N. `errors.As` — reading the concrete type back out
+
+```go
+var pgErr *pgconn.PgError
+if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+    // duplicate key
+}
+```
+
+Line by line:
+
+1. Declare a nil pointer of the type you are hoping for. Its *type* is the
+   question being asked; its contents are irrelevant.
+2. Pass its **address**. `errors.As` compares `*pgconn.PgError` against the type
+   half of `err`.
+3. Match → it copies the data pointer into `pgErr` and returns `true`. Now the
+   compiler knows the layout and `pgErr.Code` compiles.
+4. No match → it calls `err.Unwrap()` to get the error underneath and repeats.
+5. Out of layers → `false`, `pgErr` stays nil.
+
+### Why `&pgErr` and not `pgErr`
+
+**Every argument in Go is copied.** Passing `pgErr` hands over a copy of the
+nil; assigning to that copy changes nothing back home. `errors.As` needs to
+*write* to your variable, so it needs the variable's address.
+
+Identical to an out-parameter in C:
+
+```c
+void find(err_t err, PgError **out) { *out = ...; }
+
+PgError *pgErr = NULL;
+find(err, &pgErr);
+```
+
+Note what points where: you pass the address *of the variable*; what ends up
+*in* the variable is the address of the struct.
+
+### Why not a plain type assertion
+
+```go
+pgErr, ok := err.(*pgconn.PgError)   // works, but brittle
+```
+
+This only looks at the outermost error. Errors get wrapped in layers by
+`fmt.Errorf("...: %w", err)`, and a type assertion sees the wrapper, not what is
+buried inside it. `errors.As` unwraps. Use it by default.
+
+### Why not match on the message
+
+`Error()` returns something like
+`duplicate key value violates unique constraint "transfers_idempotency_key_key"`.
+Searching that string for "duplicate" works until the server runs in a different
+locale or a Postgres release rewords it — and then idempotency silently stops
+working. `Code` is stable and documented. Match on the code, never the prose.
+
+### Short-circuit matters
+
+```go
+if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+```
+
+If `As` returns false, Go never evaluates the right-hand side, so `pgErr` is
+never dereferenced while nil. Writing the two conditions in the other order
+would panic.
+
+---
+
+## N. Wrapping errors with `%w`
+
+`fmt.Errorf` builds an error with a formatted message. The `%w` verb *wraps*:
+the new error carries your text and keeps the original reachable underneath.
+
+```go
+return "", fmt.Errorf("insert entry for account %d: %w", entry.AccountID, err)
+```
+
+A caller that adds its own layer ends up with a readable chain:
+
+```
+create transfer: insert entry for account 2: ERROR: insert or update on table ...
+```
+
+Conventions:
+
+- lowercase, no trailing punctuation
+- no `"failed to"` or `"Error:"` prefix — each layer adds one, and they stack
+  into noise
+- name the *operation*, so the chain reads as a path
+- include identifying values (`%d` for an id, `%q` for a string, which quotes it
+  so an empty or whitespace value is visible rather than invisible)
+
+`%w` vs `%v`: `%v` flattens the original to text and the structure is gone
+forever. `%w` keeps it, which is what lets `errors.As` and `errors.Is` still
+find a `*PgError` several layers up.
+
+---
+
+## N. `if err := ...; err != nil`
+
+Go lets a statement declare variables scoped to the `if` block:
+
+```go
+if _, err := tx.Exec(`INSERT ...`); err != nil {
+    return "", fmt.Errorf("insert entry: %w", err)
+}
+```
+
+Idiomatic when the error is the only thing you need. It also stops short-lived
+`err`s from shadowing an outer one — a real source of confusion in long
+functions.
+
+---
+
+## N. `gofmt`
+
+Go has exactly one formatting style and every reviewer expects it.
+
+```bash
+gofmt -w ./...
+```
+
+- `-w` = **write**. Without it, the reformatted source is printed to the
+  terminal and the file is untouched.
+- `./...` is a Go toolchain path pattern: `.` is the current directory, `...`
+  means everything recursively beneath it.
+
+Gotchas:
+
+- it is **three** dots. `./..` is the parent directory.
+- run it from the module root or it only sees part of the tree.
+- bare `gofmt -w` with no path reads stdin and appears to hang.
+
+Import grouping is convention, not something `gofmt` fixes: stdlib first, blank
+line, then third-party. `gofmt` sorts alphabetically *within* a group but will
+not insert the blank line.
+
+```go
+import (
+	"database/sql"
+	"log"
+
+	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/xylonc/Go-Payment-Ledger/internal/ledger"
+)
+```

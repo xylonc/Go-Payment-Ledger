@@ -1,7 +1,7 @@
 # Ledger Concepts
 
 System-level notes: vocabulary, invariants, and the safety mechanisms.
-Language-specific notes live in `go.md`.
+Language-specific notes live in `Go.md`.
 
 ---
 
@@ -101,6 +101,28 @@ If a transaction were a local buffer, two duplicates could each build their own
 batch and both flush successfully. Because the write is real and immediate, the
 unique index is consulted at that moment, and the second request blocks.
 
+### What blocking actually buys, beyond correctness
+
+Worth being precise, because it is not what you'd guess: the second request does
+**not** receive an error straight away. It waits.
+
+Postgres cannot decide yet. If the first transaction commits, the second is a
+duplicate. If it rolls back, the second is legitimate. So the second request
+sits on that one index entry until the question is answerable.
+
+It is not stopped from *starting* — it opens its own transaction fine, and every
+statement not touching that key runs normally. One statement blocks, at one row.
+
+Two consequences, both load-bearing:
+
+**1. The stored response is always complete by the time the loser reads it.**
+The second request is released only when the first *commits*, and that commit
+already contains the `UPDATE transfers SET response_body` — same transaction.
+There is no interleaving in which the replay path observes the `''` placeholder.
+
+**2. If the first transaction rolls back, the second simply succeeds.** No
+special handling. Its insert goes through and it takes the ordinary path.
+
 ### Locks are not a mutex
 
 A mutex is one lock over a whole region — grab it and everyone waits. Postgres
@@ -133,6 +155,63 @@ with no window.
 
 **Attempt the write, handle the rejection — don't ask permission.** That
 inversion is the most interesting thing in this project.
+
+### The rejection arrives as a SQLSTATE
+
+Postgres labels every error with a five-character code called a **SQLSTATE**,
+standardised by SQL itself and stable across versions and locales. `23505` is
+`unique_violation`.
+
+It is `errno`. In C you check `errno == ENOENT`; you do not parse the English out
+of `strerror()`. Same discipline. The message text
+(`duplicate key value violates unique constraint "transfers_idempotency_key_key"`)
+is for humans and will change; the code will not.
+
+Visible directly:
+
+```
+psql ledger
+\set VERBOSITY verbose
+INSERT INTO transfers (idempotency_key, amount, status, currency, response_body)
+VALUES ('dupe-test', 100, 'succeeded', 'SGD', '{}');
+```
+
+Run it twice; the second prints the SQLSTATE alongside the message.
+
+**The rejection is the mechanism working, not breaking.** A duplicate key means
+"this caller already succeeded," so the correct response is the original body
+with a success status:
+
+| error | meaning | action |
+|---|---|---|
+| `23505` | already done | roll back, fetch stored body, return success |
+| anything else | genuine failure | propagate |
+
+### Why "any error" is not good enough
+
+The same INSERT can fail on `CHECK (amount > 0)` with a negative amount, on a
+dropped connection, on a deadlock, on a foreign key to an account that doesn't
+exist. Treating all of them as "must be a retry" sends a request with a bad
+amount off looking for a stored response that was never written — turning a
+clean validation error into a correctness bug in the one mechanism this project
+exists to demonstrate.
+
+Catch `23505`. Only `23505`.
+
+### The transaction is poisoned, and that forces the ordering
+
+Once any statement inside a Postgres transaction fails, every subsequent
+statement on it returns `25P02` (`in_failed_sql_transaction`) until it is rolled
+back. So the replay path has a fixed order:
+
+1. `tx.Rollback()`
+2. `db.QueryRow(...)` — on `db`, **not** `tx`
+
+Second reason for the same order, and the one that bites under load: an open
+transaction holds a connection from the pool (§7). Fifty goroutines each sitting
+on a dead transaction while trying to acquire a *second* connection for the
+SELECT will drain the pool and wait on each other indefinitely. Release first,
+then ask for the next one.
 
 ### `ON CONFLICT DO NOTHING` is a trap here
 
@@ -224,21 +303,66 @@ Leak them steadily and eventually every connection is checked out. The next
 `BEGIN` doesn't error — it **waits, forever**. The service stops responding, with
 no error in the logs and a healthy-looking process.
 
-This is why rollback-on-every-exit-path is reflex, not judgement.
+This is why rollback-on-every-exit-path is reflex, not judgement — and why the
+replay path in §5 rolls back *before* it asks the pool for anything else.
 
 ---
 
-## 8. Open loose end
+## 8. The placeholder, and replay vs re-render
 
-`response_body TEXT NOT NULL`, and the point of storing it is that a replay
-returns the original body byte-for-byte. That body almost certainly contains the
-transfer's id — but the id doesn't exist until the `INSERT` has run.
+`response_body TEXT NOT NULL`, and the point of storing it is that a retry
+returns the original body byte-for-byte. That body contains the transfer's `id`
+and `created_at` — neither of which exists until the `INSERT` has run.
 
-Currently written as `''`, which is a placeholder and a lie.
+**Resolved (decision 0002): insert `''`, then `UPDATE` the same row inside the
+same transaction.**
 
-Resolving it is Step 3, and the options differ in ways that matter: one quietly
-changes the "no `UPDATE` on money rows" rule, another changes where ids come
-from.
+```
+BEGIN
+  INSERT INTO transfers (... response_body = '') RETURNING id, created_at
+  -- build the JSON in Go from those values
+  UPDATE transfers SET response_body = $1 WHERE id = $2
+  INSERT INTO entries ...
+COMMIT
+```
+
+The `''` is not a lie the way it first appeared. It exists for microseconds
+between two statements in a transaction that has not committed, and nothing
+outside can observe it: a concurrent reader sees either no row at all or the row
+with its body filled in. **There is no moment in the committed history of the
+database where a transfer has an empty response body** — which is also why the
+blocking behaviour in §4 is safe.
+
+The cost, named in the README: `CHECK (response_body <> '')` isn't available,
+because the intermediate state would violate it and Postgres evaluates `CHECK`
+per statement. Only `UNIQUE`, `PRIMARY KEY`, `FOREIGN KEY` and `EXCLUDE` can be
+deferred.
+
+### Replay vs re-render
+
+The distinction the whole column exists for:
+
+- **Replay** returns the bytes the first caller received.
+- **Re-render** builds a fresh response from current code and current data.
+
+Re-render works until a deploy changes the response shape, at which point a
+client retrying last week's transfer gets something different from what it
+originally got. That also rules out `jsonb`, which parses the JSON and stores its
+meaning — whitespace discarded, keys reordered. Excellent for querying, wrong for
+a guarantee expressed in bytes.
+
+Verified behaviour, 3 August:
+
+```
+run 1  15:27:59  →  {"id":35, …, "created_at":"…T15:27:59.796721+08:00"}
+run 2  15:28:30  →  {"id":35, …, "created_at":"…T15:27:59.796721+08:00"}
+```
+
+The second call happened thirty seconds later and returned the earlier timestamp.
+It could not have rebuilt that JSON. The bytes came out of `response_body`.
+
+Two sequential runs prove the *logic*. They do not prove the *constraint* is what
+holds the line rather than timing — that needs the 50-goroutine test.
 
 ---
 

@@ -223,3 +223,50 @@ enforced by trigger (migration 0002), not by discipline.
 `transfers` is metadata about a request. Updating `response_body` once, before
 commit, rewrites no visible history, because there is no visible history yet.
 The trigger goes on `entries` only.
+
+# 0003 — `InsertTransfer` returns the response body, not the id
+
+**Applies to:** `internal/ledger/store.go`
+
+## The decision
+
+The signature is `(string, error)`. Both paths — first write and replay — return
+the same thing: the JSON body. The caller cannot tell which happened, and does
+not need to.
+
+## What it was before
+
+`(int64, error)`, returning the transfer id.
+
+That was correct for the step it was written in. Step 2's job was "prove a row
+lands and the entries sum to zero," and the id was the proof: print it, look it
+up in psql, see two entries. It did its job.
+
+Step 3 changed what the function is *for*. It is no longer "insert a transfer."
+It is "give me the response for this idempotency key, writing it first if it
+does not exist yet." That question's answer is a body.
+
+## Why the id cannot stay
+
+The caller is an HTTP handler that has to write bytes into a response. Given
+only an id it would have to build the JSON itself — which means the JSON is
+constructed in two places, the first-write path and the replay path, and they
+can drift apart.
+
+That drift is the exact failure 0002 exists to prevent. A deploy that changes
+the response shape would make a retry return different bytes than the original
+call did. Returning the stored body from one place makes the drift
+unrepresentable rather than merely unlikely.
+
+## What this costs
+
+The id is no longer available to the caller as a separate value. It is inside
+the JSON, so nothing is lost, but `GET /transfers/{id}` may want it in a more
+convenient form. Deferred until the handlers exist and the need is real rather
+than anticipated.
+
+## Note on process
+
+This was found by hitting a compile error, not by planning. That is the point of
+building in steps that each run: a wrong signature surfaces in seconds instead
+of being designed around for weeks.

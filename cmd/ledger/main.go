@@ -23,10 +23,10 @@ func main() {
 		{AccountID: 2, Amount: 500},
 	}
 
-	id, err := ledger.InsertTransfer(db, "test-key-2", "SGD", 500, entries)
+	response, err := ledger.InsertTransfer(db, "test-key-1", "SGD", 500, entries)
 	if err != nil {
 		log.Fatal(err)
 	}
 
-	log.Println("Inserted transfer", id)
+	log.Println("Response:", response)
 }
