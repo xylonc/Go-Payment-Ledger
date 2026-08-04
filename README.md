@@ -7,12 +7,23 @@ the fact.
 ## Status
 
 Working: the schema, and `InsertTransfer`, which writes a transfer and its
-entries in one database transaction and stores the response body.
+entries in one database transaction, stores the response body, and replays that
+stored body when the same idempotency key arrives again. A duplicate key comes
+back as SQLSTATE 23505, which the function catches and turns into a replay — the
+caller cannot tell a first write from a retry, and does not need to.
 
-Not done: replay on a duplicate idempotency key, the HTTP handlers,
-`ledger reconcile`, the append-only trigger on `entries`, and the tests. The
-`UNIQUE` constraint currently rejects a duplicate key with an error rather than
-returning the original response.
+Verified by hand: two sequential calls with the same key return byte-identical
+JSON, the second carrying the timestamp of the first. That proves the logic. It
+does not prove the constraint is what holds the line rather than timing — two
+requests thirty seconds apart would behave the same way under a check-then-insert
+that has a race in it. Only concurrent requests distinguish the two, and that
+test is not written yet.
+
+Not done: the 50-goroutine concurrency test, the HTTP handlers, the balance
+query, `ledger reconcile`, the append-only trigger on `entries`, and the
+remaining tests. Until migration `0002` exists, nothing in the database prevents
+an `UPDATE` or `DELETE` on `entries`; append-only is currently a rule I am
+following, not one the database enforces.
 
 ## Running it
 
@@ -22,6 +33,10 @@ psql ledger -f migrations/0001_init.sql
 psql ledger -c "INSERT INTO accounts (currency) VALUES ('SGD'), ('SGD');"
 go run ./cmd/ledger
 ```
+
+There is no server yet. `cmd/ledger` currently writes one hardcoded transfer and
+prints the response body. Run it twice without changing the key and it prints
+the same bytes the second time.
 
 ## Design
 
@@ -52,6 +67,12 @@ can't see both writes. The database can. What this costs is that a duplicate
 arrives as SQLSTATE 23505, which the service has to catch and turn into a replay
 rather than handling as a clean branch.
 
+`ON CONFLICT DO NOTHING` would remove the error and with it the protection: no
+error, no row, no id, and no way for the code to tell "I just wrote this" from
+"this already existed". The entry-writing loop would run regardless, and the
+transfer would end up with four entries that sum to zero. Reconcile would pass.
+The failure is the mechanism.
+
 **The response body is stored, not rebuilt.** `transfers.response_body` holds
 the exact JSON the first caller received. Rebuilding it from the row on each
 retry would work until a deploy changed the response shape, at which point a
@@ -63,6 +84,10 @@ bytes.
 `created_at` comes from Postgres, so the body can't be built until the row
 exists. The insert writes an empty placeholder and updates it inside the same
 transaction. Reasoning in full: `docs/Decisions/decisions.md` §0002.
+
+`InsertTransfer` returns that body rather than the transfer id, so the JSON is
+constructed in exactly one place and the first-write and replay paths cannot
+drift apart. §0003.
 
 ## What reconcile can't see
 
@@ -116,7 +141,8 @@ for.
 
 ```
 cmd/ledger/          entry point
-internal/ledger/     store, handlers
+internal/ledger/     store.go — the transfer write and replay path
 migrations/          plain SQL, applied with psql
 docs/Decisions/      numbered design decisions
+docs/Learning/       notes on Go and on the ledger's own concepts
 ```
