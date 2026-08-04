@@ -156,6 +156,9 @@ with no window.
 **Attempt the write, handle the rejection — don't ask permission.** That
 inversion is the most interesting thing in this project.
 
+Measured, not asserted: §10 records what happens when this rule is broken on
+purpose. 48 of 50 requests failed.
+
 ### The rejection arrives as a SQLSTATE
 
 Postgres labels every error with a five-character code called a **SQLSTATE**,
@@ -364,6 +367,11 @@ It could not have rebuilt that JSON. The bytes came out of `response_body`.
 Two sequential runs prove the *logic*. They do not prove the *constraint* is what
 holds the line rather than timing — that needs the 50-goroutine test.
 
+**Since 4 August that test exists** (`TestConcurrentIdempotency`) and passes
+under `-race`. Fifty goroutines, one key, one transfer row, two entries, fifty
+byte-identical bodies. §10 records what happened when it was pointed at a
+deliberately broken implementation.
+
 ---
 
 ## 9. What `reconcile` can and cannot catch
@@ -379,3 +387,77 @@ all invisible.
 This is a limit of any check internal to the system, not a flaw specific to this
 design. Real reconciliation compares against an **external source of truth**.
 This project deliberately does not, and the README says so.
+
+---
+
+## 10. Breaking it on purpose — which mechanism does which job
+
+A test that has never failed is a test being trusted on faith. On 4 August the
+implementation was sabotaged twice, and the two runs turned out to demonstrate
+different things.
+
+### Experiment 1 — break the code, keep the constraint
+
+`InsertTransfer`'s plain `INSERT` was replaced with a check-then-insert: `SELECT`
+the key first, replay if found, otherwise insert. The `23505` handler was deleted,
+on the reasoning that with the check in front it should be unreachable. That
+reasoning is exactly the bug.
+
+Result:
+
+```
+transferCount  = 1     ← assertion silent
+entryCount     = 2     ← assertion silent
+48 of 50 bodies empty  ← assertion fired
+```
+
+**Prediction was wrong, and the reason is the finding.** I expected duplicate
+transfer rows. There were none, because the `UNIQUE` constraint was still on the
+table. The race happened — 48 goroutines checked, saw nothing, and attempted to
+insert — and Postgres rejected every one of them.
+
+So the data stayed perfect and 48 callers got a 500 instead of a receipt.
+
+Reading the run more closely: goroutine 0 won and committed transfer 287.
+Goroutine 26 is the only one absent from the error list — the single goroutine
+whose `SELECT` happened to land *after* that commit, so it replayed correctly.
+One out of forty-nine. **That ratio is the width of the race window, measured.**
+
+### Experiment 2 — drop the constraint as well
+
+`ALTER TABLE transfers DROP CONSTRAINT transfers_idempotency_key_key`, code still
+broken. Now `transferCount != 1` fires, and `entryCount != 2` with it, because
+every duplicate transfer drags its own two entries in.
+
+This is the world where idempotency lives in application code alone.
+
+### The conclusion
+
+Two jobs that are easy to conflate until you remove one at a time:
+
+| | Job | Enforced by |
+|---|---|---|
+| `UNIQUE` constraint | duplicate rows cannot exist | **Postgres** |
+| `23505` handling | turn a rejection into a replay | **Go** |
+
+Break the Go and the money is safe; callers get loud, obvious 500s. Break the
+constraint and every caller gets a clean 200 while the payer is charged N times —
+no errors, no logs, nothing to notice until a balance is wrong.
+
+**Loud failure versus silent one.** That is what putting the guarantee in the
+database buys, and it is a better answer to "why not just check first?" than any
+argument from principle, because it is a measurement.
+
+### A side observation: id gaps
+
+The first successful concurrency run produced transfer id **66**, when the last
+hand-written transfer had been id 35. Around thirty ids consumed, one row
+committed.
+
+Postgres sequences are non-transactional: every goroutine that reached the INSERT
+drew a fresh id, and the ones that rolled back kept theirs consumed. The count is
+lower than 50 because only some goroutines got that far before the winner
+committed; the rest were rejected outright.
+
+Already named in the README as "IDs are unique but not gapless." This is the
+receipt.

@@ -6,24 +6,31 @@ the fact.
 
 ## Status
 
-Working: the schema, and `InsertTransfer`, which writes a transfer and its
-entries in one database transaction, stores the response body, and replays that
-stored body when the same idempotency key arrives again. A duplicate key comes
-back as SQLSTATE 23505, which the function catches and turns into a replay — the
-caller cannot tell a first write from a retry, and does not need to.
+Working: the schema, `InsertTransfer` — which writes a transfer and its entries
+in one database transaction, stores the response body, and replays that stored
+body when the same idempotency key arrives again — and the concurrency test that
+proves it. A duplicate key comes back as SQLSTATE 23505, which the function
+catches and turns into a replay; the caller cannot tell a first write from a
+retry, and does not need to.
 
-Verified by hand: two sequential calls with the same key return byte-identical
-JSON, the second carrying the timestamp of the first. That proves the logic. It
-does not prove the constraint is what holds the line rather than timing — two
-requests thirty seconds apart would behave the same way under a check-then-insert
-that has a race in it. Only concurrent requests distinguish the two, and that
-test is not written yet.
+`TestConcurrentIdempotency` fires 50 goroutines at one freshly generated
+idempotency key and asserts three things: exactly one transfer row, exactly two
+entries, and 50 byte-identical response bodies. It passes under `-race`.
 
-Not done: the 50-goroutine concurrency test, the HTTP handlers, the balance
-query, `ledger reconcile`, the append-only trigger on `entries`, and the
-remaining tests. Until migration `0002` exists, nothing in the database prevents
-an `UPDATE` or `DELETE` on `entries`; append-only is currently a rule I am
-following, not one the database enforces.
+Each assertion catches a different failure. One row means no second writer got
+through. Two entries mean no loser wrote entries anyway and no winner wrote
+partially. Identical bodies mean the 49 losers replayed the stored bytes rather
+than re-rendering fresh JSON — the database can be perfectly correct while every
+retry hands its caller a different response, and only the third assertion sees
+that.
+
+The test has been made to fail on purpose, which is the only way to know it is
+wired to anything. Results in `docs/Learning/Notes.md` §10.
+
+Not done: the HTTP handlers, the balance query, `ledger reconcile`, the
+append-only trigger on `entries`, and tests 2 through 4. Until migration `0002`
+exists, nothing in the database prevents an `UPDATE` or `DELETE` on `entries`;
+append-only is currently a rule I am following, not one the database enforces.
 
 ## Running it
 
@@ -31,12 +38,14 @@ following, not one the database enforces.
 createdb ledger
 psql ledger -f migrations/0001_init.sql
 psql ledger -c "INSERT INTO accounts (currency) VALUES ('SGD'), ('SGD');"
-go run ./cmd/ledger
+
+go run ./cmd/ledger          # writes one hardcoded transfer, prints the body
+go test ./... -race          # the concurrency test
 ```
 
 There is no server yet. `cmd/ledger` currently writes one hardcoded transfer and
-prints the response body. Run it twice without changing the key and it prints
-the same bytes the second time.
+prints the response body. Run it twice without changing the key and it prints the
+same bytes the second time.
 
 ## Design
 
@@ -66,6 +75,19 @@ charging the payer twice. Application code can't close that window because it
 can't see both writes. The database can. What this costs is that a duplicate
 arrives as SQLSTATE 23505, which the service has to catch and turn into a replay
 rather than handling as a clean branch.
+
+That argument is testable, so it was tested. Replacing the constraint-based path
+with a good-faith check-then-insert left the database **correct** — one transfer,
+two entries — because the `UNIQUE` constraint rejected all 48 racing writers. What
+broke was that 48 of 50 callers received an error instead of a receipt. Exactly
+one goroutine out of 49 happened to run its `SELECT` after the winner committed
+and replayed correctly; that ratio is the width of the race window, measured
+rather than argued.
+
+Dropping the constraint as well is the version that matters: then every caller
+gets a clean `200` and the payer is charged 49 extra times, with nothing in the
+logs. **Loud failure versus silent one** is what putting the guarantee in the
+database buys. Full write-up in `docs/Learning/Notes.md` §10.
 
 `ON CONFLICT DO NOTHING` would remove the error and with it the protection: no
 error, no row, no id, and no way for the code to tell "I just wrote this" from
@@ -126,7 +148,14 @@ Postgres evaluates `CHECK` per statement. Deferring it would work, except
 Postgres only defers `UNIQUE`, `PRIMARY KEY`, `FOREIGN KEY` and `EXCLUDE`.
 
 IDs are unique but not gapless. Sequences are non-transactional, so a rolled-back
-insert consumes an ID permanently. Nothing should read anything into the gaps.
+insert consumes an ID permanently — the first concurrency run committed one row
+and consumed around thirty IDs doing it. Nothing should read anything into the
+gaps.
+
+The test writes to the development database and never cleans up. One transfer and
+two entries accumulate per run, and assertions are scoped by idempotency key
+rather than counting the whole table. A throwaway database per run is the real
+answer and isn't built here. Reasoning: `docs/Decisions/decisions.md` §0004.
 
 ## Not included
 
@@ -141,7 +170,8 @@ for.
 
 ```
 cmd/ledger/          entry point
-internal/ledger/     store.go — the transfer write and replay path
+internal/ledger/     store.go      — the transfer write and replay path
+                     store_test.go — the 50-goroutine concurrency test
 migrations/          plain SQL, applied with psql
 docs/Decisions/      numbered design decisions
 docs/Learning/       notes on Go and on the ledger's own concepts

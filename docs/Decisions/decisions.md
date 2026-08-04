@@ -224,6 +224,8 @@ enforced by trigger (migration 0002), not by discipline.
 commit, rewrites no visible history, because there is no visible history yet.
 The trigger goes on `entries` only.
 
+---
+
 # 0003 — `InsertTransfer` returns the response body, not the id
 
 **Applies to:** `internal/ledger/store.go`
@@ -270,3 +272,78 @@ than anticipated.
 This was found by hitting a compile error, not by planning. That is the point of
 building in steps that each run: a wrong signature surfaces in seconds instead
 of being designed around for weeks.
+
+---
+
+# 0004 — The concurrency test generates a fresh key per run
+
+**Applies to:** `internal/ledger/store_test.go`
+
+## The decision
+
+```go
+key := fmt.Sprintf("concurrency-%d", time.Now().UnixNano())
+```
+
+Called **once**, before the goroutines launch. All fifty share that one variable,
+so within a run every goroutine sends an identical key. Across runs the key is
+different every time.
+
+Two properties, and they are easy to confuse:
+
+- **same key within a run** — that is the collision being tested
+- **different key across runs** — that is what keeps the collision *unresolved*
+
+## Why a hardcoded key silently ruins the test
+
+Suppose the key were the literal `"concurrency-test-1"`. The first run behaves
+correctly. Every run after that does something quite different:
+
+The row from run 1 is already committed. All fifty goroutines attempt the insert,
+all fifty hit `23505` immediately, all fifty roll back and replay. Now check the
+assertions — one transfer row, two entries, fifty identical bodies. **All pass.**
+
+The test goes green having exercised nothing. Every goroutine took the replay
+path, which two sequential calls already proved on 3 August. The fifty goroutines
+are decoration.
+
+That is worse than a failing test. A failure tells you something; this tells you
+you are safe while testing the easy case.
+
+## Which of the two collisions matters
+
+There are two ways a duplicate key can collide, and only one of them is hard:
+
+**Retry after failure.** The first transfer already committed. The second insert
+collides with committed data and is rejected instantly. Postgres has all the
+information it needs.
+
+**Two arriving simultaneously.** Nothing has committed. The second insert hits an
+index entry belonging to an open transaction, and Postgres **cannot answer yet** —
+if the first commits, the second is a duplicate; if it rolls back, the second is
+legitimate. So the second request *blocks* until the question becomes answerable.
+
+That blocking window is the one a check-then-insert leaves open, and it is the
+only thing worth fifty goroutines. A reused key skips straight past it into the
+easy case.
+
+## The same failure as 0001
+
+An assertion that cannot fail is not an assertion. With a reused key,
+`transferCount != 1` is unfalsifiable for the same structural reason
+`-amount + amount` is: the thing being checked is guaranteed by construction
+rather than tested.
+
+This turned out to be true in a second place as well. With the `UNIQUE`
+constraint on the table, `transferCount` can *never* exceed 1 no matter how
+broken the Go code is — the database refuses. Seeing that assertion fire at all
+required dropping the constraint. Recorded in `docs/Learning/Notes.md` §10.
+
+## What it costs
+
+The table accumulates one transfer and two entries per test run. Real suites
+either truncate between runs or use a throwaway database; neither is interesting
+here and both are out of scope. Named in the README's limitations instead.
+
+Assertions must therefore be scoped by key. `SELECT COUNT(*) FROM transfers`
+counts every run ever performed; `WHERE idempotency_key = $1` counts this one.
