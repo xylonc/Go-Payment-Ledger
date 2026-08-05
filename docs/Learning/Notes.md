@@ -370,7 +370,7 @@ holds the line rather than timing — that needs the 50-goroutine test.
 **Since 4 August that test exists** (`TestConcurrentIdempotency`) and passes
 under `-race`. Fifty goroutines, one key, one transfer row, two entries, fifty
 byte-identical bodies. §10 records what happened when it was pointed at a
-deliberately broken implementation.
+deliberately broken implementation, and at a deliberately broken schema.
 
 ---
 
@@ -384,6 +384,16 @@ Editing one entry breaks the group sum and reconcile exits non-zero.
 and +5000 sums to zero perfectly happily. Wrong amount, wrong account, fraud —
 all invisible.
 
+**Also cannot: duplicates.** §10's second experiment produced fifty transfer
+rows for one idempotency key. Every one of them was internally perfect — two
+entries, summing to zero — so `reconcile` returns nothing and exits clean while
+the payer has been charged fifty times.
+
+That is worth stating plainly because it is easy to assume the reconcile command
+is a backstop for idempotency. It is not. **Duplication is not incoherence.**
+Only the `UNIQUE` constraint sees it, and only at the moment of writing; there is
+no after-the-fact check that recovers it.
+
 This is a limit of any check internal to the system, not a flaw specific to this
 design. Real reconciliation compares against an **external source of truth**.
 This project deliberately does not, and the README says so.
@@ -392,11 +402,21 @@ This project deliberately does not, and the README says so.
 
 ## 10. Breaking it on purpose — which mechanism does which job
 
-A test that has never failed is a test being trusted on faith. On 4 August the
-implementation was sabotaged twice, and the two runs turned out to demonstrate
-different things.
+A test that has never failed is a test being trusted on faith. The implementation
+and the schema were each sabotaged once, in separate runs, and the two results
+demonstrate opposite failure modes.
+
+The experiments differ by **one variable each**, which is what makes the results
+attributable:
+
+| | Go code | `UNIQUE` constraint | Data | Callers |
+|---|---|---|---|---|
+| **Experiment 1** | broken | present | correct | 48 errors — **loud** |
+| **Experiment 2** | correct | dropped | 50 duplicates | 50 receipts — **silent** |
 
 ### Experiment 1 — break the code, keep the constraint
+
+*(4 August)*
 
 `InsertTransfer`'s plain `INSERT` was replaced with a check-then-insert: `SELECT`
 the key first, replay if found, otherwise insert. The `23505` handler was deleted,
@@ -423,13 +443,73 @@ Goroutine 26 is the only one absent from the error list — the single goroutine
 whose `SELECT` happened to land *after* that commit, so it replayed correctly.
 One out of forty-nine. **That ratio is the width of the race window, measured.**
 
-### Experiment 2 — drop the constraint as well
+### Experiment 2 — drop the constraint, keep the code correct
 
-`ALTER TABLE transfers DROP CONSTRAINT transfers_idempotency_key_key`, code still
-broken. Now `transferCount != 1` fires, and `entryCount != 2` with it, because
-every duplicate transfer drags its own two entries in.
+*(5 August)*
 
-This is the world where idempotency lives in application code alone.
+```sql
+ALTER TABLE transfers DROP CONSTRAINT transfers_idempotency_key_key;
+```
+
+Nothing in Go changed. `store.go` was the working version: plain `INSERT`, no
+check in front of it, `23505` handler intact.
+
+Predicted beforehand: all fifty inserts commit. They did.
+
+```
+transferCount  = 50    ← assertion fired
+entryCount     = 100   ← from psql, see below
+errors         = none
+```
+
+Fifty transfer rows sharing one idempotency key, a hundred entries, and **not one
+error from any goroutine**. Every caller received a clean, well-formed receipt
+with its own id and timestamp. The `23505` branch never executed, because with no
+constraint there was no `23505` to catch.
+
+The correct code offered no protection whatsoever. **Idempotency was never in the
+application** — the application only ever handled the *rejection*.
+
+Three mechanical notes from the run, each worth keeping:
+
+**The entry count had to come from psql.** `transferCount != 1` uses `Fatalf`,
+which stops the test immediately, so the two later assertions never ran. That
+ordering is deliberate (`Go.md` §14): the count assertion guards the
+`SELECT id … WHERE idempotency_key = $1` below it, which would otherwise have
+silently returned one row out of fifty and compared its entry count against 2.
+
+**The first attempt returned a false pass.** Go caches test results and reasons
+only about source files — it cannot see the database. The constraint was dropped,
+nothing in Go changed, and `go test` reprinted the previous green result marked
+`(cached)`. Every input this test actually depends on is invisible to that cache.
+`-count=1` is mandatory for any experiment that changes the schema or the data.
+Written up in `Go.md` §19.
+
+**`\d` is a psql meta-command, not SQL.** A first attempt put `\d transfers`, a
+`--` comment and the `ALTER TABLE` on one line; psql parsed the line itself,
+doesn't treat `--` as a comment, and discarded everything after `\d transfers` as
+"extra argument ignored". The `ALTER` never reached the server. Backslash commands
+get a line to themselves.
+
+### Putting the constraint back
+
+```sql
+ALTER TABLE transfers ADD CONSTRAINT transfers_idempotency_key_key
+  UNIQUE (idempotency_key);
+```
+
+refuses while the duplicates are still in the table. The child rows go first
+(`entries` has a foreign key to `transfers`), then the parents, then the
+constraint.
+
+That refusal is the same mechanism firing a third time: the database will not
+accept a state that contradicts the rule, **including retroactively**. An
+application-level check has no equivalent — it can only ever police writes made
+after it was deployed.
+
+Worth noting the cleanup ran `DELETE` on `entries`, which is legal only because
+migration `0002` does not exist yet. Once the append-only trigger lands, this
+experiment becomes unrepeatable without disabling it.
 
 ### The conclusion
 
@@ -440,9 +520,10 @@ Two jobs that are easy to conflate until you remove one at a time:
 | `UNIQUE` constraint | duplicate rows cannot exist | **Postgres** |
 | `23505` handling | turn a rejection into a replay | **Go** |
 
-Break the Go and the money is safe; callers get loud, obvious 500s. Break the
-constraint and every caller gets a clean 200 while the payer is charged N times —
-no errors, no logs, nothing to notice until a balance is wrong.
+Break the Go and the money is safe; callers get loud, obvious 500s and someone is
+paged within minutes. Break the constraint and every caller gets a clean 200 while
+the payer is charged N times — no errors, no logs, nothing to notice until a
+balance is wrong, and `reconcile` will not find it (§9).
 
 **Loud failure versus silent one.** That is what putting the guarantee in the
 database buys, and it is a better answer to "why not just check first?" than any
@@ -459,5 +540,5 @@ drew a fresh id, and the ones that rolled back kept theirs consumed. The count i
 lower than 50 because only some goroutines got that far before the winner
 committed; the rest were rejected outright.
 
-Already named in the README as "IDs are unique but not gapless." This is the
+Already named in the README as "IDs are unique but not gapless". This is the
 receipt.

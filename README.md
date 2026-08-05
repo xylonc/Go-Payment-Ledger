@@ -24,8 +24,9 @@ than re-rendering fresh JSON — the database can be perfectly correct while eve
 retry hands its caller a different response, and only the third assertion sees
 that.
 
-The test has been made to fail on purpose, which is the only way to know it is
-wired to anything. Results in `docs/Learning/Notes.md` §10.
+The test has been made to fail on purpose, twice and in two different ways, which
+is the only way to know it is wired to anything. Results in
+`docs/Learning/Notes.md` §10.
 
 Not done: the HTTP handlers, the balance query, `ledger reconcile`, the
 append-only trigger on `entries`, and tests 2 through 4. Until migration `0002`
@@ -39,9 +40,13 @@ createdb ledger
 psql ledger -f migrations/0001_init.sql
 psql ledger -c "INSERT INTO accounts (currency) VALUES ('SGD'), ('SGD');"
 
-go run ./cmd/ledger          # writes one hardcoded transfer, prints the body
-go test ./... -race          # the concurrency test
+go run ./cmd/ledger                    # writes one hardcoded transfer, prints the body
+go test ./... -race -count=1           # the concurrency test
 ```
+
+`-count=1` is not decoration. Go caches test results and reasons only about
+source files, so a test whose real inputs live in Postgres will happily reprint a
+stale `ok (cached)` after the database has changed underneath it.
 
 There is no server yet. `cmd/ledger` currently writes one hardcoded transfer and
 prints the response body. Run it twice without changing the key and it prints the
@@ -76,7 +81,9 @@ can't see both writes. The database can. What this costs is that a duplicate
 arrives as SQLSTATE 23505, which the service has to catch and turn into a replay
 rather than handling as a clean branch.
 
-That argument is testable, so it was tested. Replacing the constraint-based path
+That argument is testable, so it was tested twice — breaking one thing at a time.
+
+*Break the Go code, keep the constraint.* Replacing the constraint-based path
 with a good-faith check-then-insert left the database **correct** — one transfer,
 two entries — because the `UNIQUE` constraint rejected all 48 racing writers. What
 broke was that 48 of 50 callers received an error instead of a receipt. Exactly
@@ -84,10 +91,20 @@ one goroutine out of 49 happened to run its `SELECT` after the winner committed
 and replayed correctly; that ratio is the width of the race window, measured
 rather than argued.
 
-Dropping the constraint as well is the version that matters: then every caller
-gets a clean `200` and the payer is charged 49 extra times, with nothing in the
-logs. **Loud failure versus silent one** is what putting the guarantee in the
-database buys. Full write-up in `docs/Learning/Notes.md` §10.
+*Break the constraint, keep the code.* `ALTER TABLE transfers DROP CONSTRAINT
+transfers_idempotency_key_key`, with `store.go` untouched and correct. Fifty
+goroutines produced **fifty transfer rows on one idempotency key, a hundred
+entries, and not one error**. Every caller received a clean, well-formed receipt
+with its own id and timestamp. The `23505` branch never executed, because with no
+constraint there was nothing to reject. The correct code offered no protection at
+all — it only ever handled the rejection.
+
+**Loud failure versus silent one.** Break the Go and someone is paged in minutes.
+Break the constraint and the payer is charged fifty times with nothing in the
+logs and nothing for `reconcile` to find. That is what putting the guarantee in
+the database buys, and it is a better answer to "why not just check first?" than
+any argument from principle, because it is a measurement. Full write-up in
+`docs/Learning/Notes.md` §10.
 
 `ON CONFLICT DO NOTHING` would remove the error and with it the protection: no
 error, no row, no id, and no way for the code to tell "I just wrote this" from
@@ -121,6 +138,13 @@ wrote one leg and died, a manual `UPDATE` in psql, a migration that touched
 money rows. It does not catch a transfer that was recorded perfectly and should
 never have happened. Wrong amount, wrong account, fraudulent request — buggy
 code writing `-5000` and `+5000` balances exactly.
+
+**It also does not catch duplicates**, which is worth stating because it's the
+natural thing to assume a reconcile command would backstop. The constraint-dropped
+experiment above produced fifty transfers for one key, every one of them
+internally perfect. Reconcile finds nothing and exits clean while the payer is
+down fifty times the amount. Duplication is not incoherence; only the `UNIQUE`
+constraint sees it, and only at the moment of writing.
 
 Any check internal to a system has this limit. Real reconciliation compares the
 ledger against something outside it, a bank statement or a card network file.

@@ -979,7 +979,9 @@ db.QueryRow(`SELECT id FROM transfers WHERE idempotency_key = $1`, key)
 
 In `store_test.go` the count assertion runs first *and* `Fatalf`s on failure,
 which is what makes the second query safe. That ordering is deliberate, not
-stylistic.
+stylistic — and it was load-bearing on 5 August, when the constraint-dropped
+experiment produced fifty rows for one key. The `Fatalf` stopped the test before
+the `SELECT id` could return an arbitrary one of them. `Notes.md` §10.
 
 ### Placeholders
 
@@ -1301,32 +1303,47 @@ runs reporting one each.
 library types that documents this explicitly, which is what makes `t.Errorf`
 inside a goroutine legal.
 
+**A consequence to expect:** a `Fatalf` on the first assertion means you see one
+failure, not three. On 5 August `transferCount = 50` fired and the entry count
+never ran; the 100-entry figure had to come from psql afterwards. That is the
+design working, not a gap — the assertions below it were unsafe once the first
+one was false.
+
 ### Running
 
 ```bash
 go test ./internal/ledger        # one package
 go test ./internal/ledger -v     # verbose: each test name and t.Log output
 go test ./... -race              # everything, with the race detector
+go test ./... -race -count=1     # ... and bypass the result cache (§19)
 ```
 
 Silence means pass.
 
 ### Make it fail on purpose
 
-A test that has never failed is a test being trusted on faith. Break the
-implementation deliberately, watch the test go red, then revert.
+A test that has never failed is a test being trusted on faith. Break something
+deliberately, watch the test go red, then revert.
 
-Doing that on 4 August produced a result nobody predicted and taught more than
-the passing run did — written up in `Notes.md` §10. Short version: the expected
-assertion stayed silent, a different one fired, and the reason why isolated
-exactly which mechanism was doing which job.
+Done twice, and the two runs demonstrate opposite things — written up in
+`Notes.md` §10:
 
-Two things worth carrying from it:
+| | broken | result |
+|---|---|---|
+| 4 Aug | the Go code | data stayed correct, 48 callers got errors |
+| 5 Aug | the `UNIQUE` constraint | 50 duplicate transfers, zero errors |
+
+Four things worth carrying from them:
 
 - **Predict the failure before running it.** A wrong prediction is information.
+  The 4 August prediction was wrong and taught more than the passing run did.
 - **An assertion that cannot fail is not an assertion.** With the `UNIQUE`
   constraint in place, `transferCount != 1` can never fire no matter how broken
   the Go code is. Seeing it fire required dropping the constraint.
+- **Change one variable per experiment.** Breaking the code *and* the schema
+  together gives a red test you can't attribute to either.
+- **Check the test actually ran.** See §19 — the first attempt at the 5 August
+  experiment returned a cached pass.
 
 ---
 
@@ -1346,7 +1363,37 @@ go mod tidy                   # sync go.mod and go.sum with actual imports
 **`./...` is three dots** — "this directory and everything below." `./..` is the
 parent directory and will not do what you want.
 
-`gofmt`:
+### The test result cache
+
+Go caches test results. If the package's source files, the test binary and the
+command-line flags are all unchanged since a previous successful run, `go test`
+**does not run the test** — it reprints the stored result:
+
+```
+ok      github.com/xylonc/Go-Payment-Ledger/internal/ledger     (cached)
+```
+
+`(cached)` in place of a duration is the tell. It is easy to miss, because the
+line still says `ok`.
+
+**The cache reasons about source code. It cannot see the database.** Every input
+this project's test actually depends on — the schema, the constraints, the rows —
+is invisible to it. So:
+
+```bash
+go test ./internal/ledger -race -count=1
+```
+
+`-count=1` means "run once" rather than reusing a result, and is the idiomatic
+way to force execution. **Mandatory after any change to the database.** On
+5 August the constraint was dropped, nothing in Go changed, and `go test`
+cheerfully reprinted the previous green result — a false pass that briefly looked
+like the `ALTER TABLE` hadn't worked. `Notes.md` §10.
+
+(`go clean -testcache` wipes the cache entirely. Heavier than needed; `-count=1`
+is the per-run answer.)
+
+### `gofmt`
 
 - `-w` = **write**. Without it the reformatted source is printed to the terminal
   and the file is untouched.
@@ -1369,6 +1416,32 @@ import (
 	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/xylonc/Go-Payment-Ledger/internal/ledger"
 )
+```
+
+### psql, since it is half the toolchain here
+
+Two parsers share one prompt, and they have different rules.
+
+**Backslash commands (`\d`, `\q`, `\set`) are psql's own**, not SQL. psql splits
+the line on whitespace itself and **does not understand `--` comments**. So this:
+
+```
+\d transfers    -- confirm the constraint name
+ALTER TABLE transfers DROP CONSTRAINT transfers_idempotency_key_key;
+```
+
+produces a stream of `\d: extra argument "..." ignored` and the `ALTER` never
+reaches the server at all. The rule: **a backslash command gets its own line,
+with nothing after it.** SQL statements can carry `--` comments freely, because
+those go to Postgres, which does understand them.
+
+Useful ones:
+
+```
+\d transfers        describe a table — columns, indexes, constraints
+\dt                 list tables
+\set VERBOSITY verbose    show SQLSTATE codes on errors
+\q                  quit
 ```
 
 ---
@@ -1490,6 +1563,10 @@ Notes:
   connection while asking for a second one.
 - The signature returns the body rather than the id, so first-write and replay
   are indistinguishable to the caller. Decision 0003.
+- **Nothing in this function enforces idempotency.** Measured on 5 August: with
+  the `UNIQUE` constraint dropped and this code unchanged, fifty concurrent calls
+  produced fifty transfers and no errors. The `23505` branch handles a rejection;
+  it cannot produce one.
 
 ### Bugs hit while writing it
 
