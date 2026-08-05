@@ -21,7 +21,7 @@ func TestConcurrentIdempotency(t *testing.T) {
 		t.Fatalf("ping database: %v", err)
 	}
 
-	//idempotency key generated using timer so its unique each test run 
+	//idempotency key generated using timer so its unique each test run
 	key := fmt.Sprintf("concurrency-%d", time.Now().UnixNano())
 
 	entries := []Entry{
@@ -39,7 +39,7 @@ func TestConcurrentIdempotency(t *testing.T) {
 		go func() {
 			defer wg.Done()
 
-			body, err := InsertTransfer(db, key, "SGD", 500, entries)
+			body, _, err := InsertTransfer(db, key, "SGD", 500, entries)
 			if err != nil {
 				t.Errorf("goroutine %d: %v", i, err)
 				return
@@ -71,23 +71,23 @@ func TestConcurrentIdempotency(t *testing.T) {
 	}
 
 	var entryCount int
-	if err:= db.QueryRow(`
+	if err := db.QueryRow(`
 		SELECT COUNT(*) FROM entries WHERE transfer_id = $1`,
 		transferID,
-	).Scan(&entryCount) ; err != nil{
+	).Scan(&entryCount); err != nil {
 		t.Fatalf("count entries: %v", err)
 	}
-	//assert only 2 entries 
-	if entryCount != 2{
+	//assert only 2 entries
+	if entryCount != 2 {
 		t.Errorf("got %d entries for transfer %d, want 2", entryCount, transferID)
 	}
 
-	if bodies[0] == ""{
+	if bodies[0] == "" {
 		t.Fatalf("goroutine 0 produced no body")
 	}
-		for i, body := range bodies {
-			//asert the response body for all same as the first one created
-			//not building new bodies but returning the original 
+	for i, body := range bodies {
+		//asert the response body for all same as the first one created
+		//not building new bodies but returning the original
 		if body != bodies[0] {
 			t.Errorf("goroutine %d body differs:\n got  %s\n want %s", i, body, bodies[0])
 		}

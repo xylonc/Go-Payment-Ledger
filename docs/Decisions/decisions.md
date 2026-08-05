@@ -236,6 +236,12 @@ The signature is `(string, error)`. Both paths — first write and replay — re
 the same thing: the JSON body. The caller cannot tell which happened, and does
 not need to.
 
+> **Amended by 0005.** The signature is now `(string, bool, error)`. What
+> survives unchanged is the part that mattered: the *body* is identical on both
+> paths and is constructed in exactly one place. What 0005 corrects is the
+> sentence above — the caller now can tell which path ran, just not from the
+> bytes. See 0005 for why that turned out to be worth a return value.
+
 ## What it was before
 
 `(int64, error)`, returning the transfer id.
@@ -266,6 +272,11 @@ The id is no longer available to the caller as a separate value. It is inside
 the JSON, so nothing is lost, but `GET /transfers/{id}` may want it in a more
 convenient form. Deferred until the handlers exist and the need is real rather
 than anticipated.
+
+Resolved, now that they do exist: the handlers never needed it. `POST` writes
+the body through untouched, and `GET /transfers/{id}` receives the id from the
+URL rather than from the store. The anticipated need never materialised, which
+is the argument for having waited.
 
 ## Note on process
 
@@ -347,3 +358,332 @@ here and both are out of scope. Named in the README's limitations instead.
 
 Assertions must therefore be scoped by key. `SELECT COUNT(*) FROM transfers`
 counts every run ever performed; `WHERE idempotency_key = $1` counts this one.
+
+---
+
+# 0005 — The status code distinguishes a first write from a replay
+
+**Applies to:** `internal/ledger/store.go`, `internal/httpapi/server.go`
+
+## The decision
+
+`InsertTransfer` returns `(string, bool, error)`. The bool is `replayed`. The
+handler maps it to a status code and nothing else:
+
+```go
+status := http.StatusCreated   // 201 — this call wrote the row
+if replayed {
+    status = http.StatusOK     // 200 — this call returned a stored one
+}
+```
+
+The response **body** is identical either way. Only the status line differs.
+
+## The question that forced it
+
+0003 says the caller cannot tell a first write from a replay, deliberately. But
+an HTTP handler has to pick a number, and the two obvious numbers disagree: 201
+for "I created something", 200 for "here is the thing you already made".
+
+Three options. The one that looks most correct is not the one that decides it.
+
+## Why 200-always is nearly right
+
+The strong argument for collapsing both to 200 is not "the client can figure it
+out from `created_at`" — it can't. A replaying client has no reference point; the
+timestamp could be from thirty seconds ago or from a request that timed out five
+milliseconds earlier, and nothing in the response says which.
+
+The real argument is better than that: **the client should not need to know.** A
+client that branches on created-versus-replayed is a client behaving differently
+on retry, which is precisely the thing idempotency exists to eliminate. If the
+distinction leaked into the body, that branch becomes possible to write.
+
+## Why it is still wrong
+
+That argument establishes the *client* does not need the distinction. It does not
+establish that nobody does.
+
+A replay is a real operational event. It means a caller did not receive the
+response to its first attempt — a timeout, a dropped connection, a client giving
+up a beat early. Note what it is *not*: a service that is down produces no
+replays at all, because nobody got a response to retry. Replays are the signature
+of the middle failure, where the write succeeded and the answer did not arrive.
+That failure is invisible from the server's side. The request completed, the
+transfer committed, the log line said 201.
+
+Split the codes and the retry rate falls out of the access log for free. No
+metrics library, no instrumentation. Somebody asks "are we timing out under
+load?" and the answer is a `grep`. Collapse them and that signal does not exist,
+and recovering it later means adding logging that a different integer would have
+given away.
+
+## Why the bool and not a field in the body
+
+A `"replayed": true` field would change the response shape between the two paths,
+which breaks the guarantee 0002 exists for. The bytes must be identical. The
+status line sits outside the body and costs nothing.
+
+## The failure mode this had while being written
+
+The first version returned `true` on both success paths. It compiled, ran, and
+would have reported a replay for 100% of traffic forever.
+
+**A value that cannot vary carries no information.** This is now the third
+instance of the same structural mistake in this project:
+
+| | the thing that could not vary |
+|---|---|
+| 0001 | `-amount + amount`, always zero |
+| 0004 | a hardcoded key, so every goroutine replays |
+| 0005 | `true` on both paths, so the bool is a constant |
+
+Worth noticing that no test would have caught it. Every existing assertion is
+about bodies and row counts; nothing looks at the bool, and there is no input
+that makes a constant differ.
+
+## On the error path the bool is false
+
+```go
+return "", false, fmt.Errorf("replay stored response for key %q: %w", ...)
+```
+
+That branch is reached *on* the replay path, so `true` looks more honest. It
+isn't. When `err != nil` the other returns are not defined to mean anything, and
+zero values are the convention because they are the least likely to be mistaken
+for a real answer if a caller breaks that contract.
+
+Concretely: a handler that logged the bool before checking the error would, with
+`true` there, count failed database lookups as successful replays — inflating
+exactly the metric the bool was added to produce. With `false` it undercounts by
+one, which is what it should do, because no replay was served.
+
+## Naming
+
+`replayed`, not `duplicateKey`. The name describes the *outcome* — a stored
+response was returned — rather than the *mechanism* that produced it. The error
+branch above is exactly a case where the mechanism fired and the outcome did not
+happen, so a name pointing at the mechanism would be wrong there.
+
+## What it costs
+
+The status code is not stored alongside `response_body`, so it is not strictly
+part of the replayed artifact. Today that is harmless: every transfer is a
+success and the first-write code is always 201, so storing it would be storing a
+constant. If `failed` ever becomes reachable, this needs revisiting. Named in the
+README.
+
+---
+
+# 0006 — "Not found" is not an error
+
+**Applies to:** `internal/ledger/store.go`, `internal/httpapi/server.go`
+
+## The decision
+
+Read functions return a bool alongside the value:
+
+```go
+func GetTransfer(db *sql.DB, id int64) (Transfer, bool, error)
+func GetBalance(db *sql.DB, accountID int64) (int64, bool, error)
+```
+
+The store catches `sql.ErrNoRows` and converts it into `found = false` with a
+**nil** error. Three outcomes, cleanly separated:
+
+| err | found | meaning | status |
+|---|---|---|---|
+| non-nil | false | the query failed | 500 |
+| nil | false | no such row | 404 |
+| nil | true | here it is | 200 |
+
+The middle row is the point. A request for transfer 999999 is a perfectly
+successful query that matched nothing. Nothing went wrong, so nothing should
+travel in the error return.
+
+## Why two outcomes are not enough
+
+404 and 500 say very different things. 404 is the client asking for something
+that isn't there — expected, routine, their problem. 500 is "we broke" and should
+page someone.
+
+Collapse them and you get one of two bad results. Return 500 for a missing
+transfer and every typo'd URL looks like an outage. Return 404 when the database
+is genuinely down and a real failure becomes invisible to monitoring.
+
+## Why the handler does not inspect the error itself
+
+`errors.Is(err, sql.ErrNoRows)` in the handler would work. It would also mean
+`internal/httpapi` imports `database/sql` vocabulary in order to know what a 404
+is — storage detail leaking into the layer that is supposed to know only HTTP.
+
+The boundary that is actually being defended:
+
+```
+internal/ledger    imports database/sql and pgconn.  Speaks SQL.
+internal/httpapi   imports net/http and encoding/json.  Speaks HTTP.
+```
+
+`httpapi` does hold a `*sql.DB`, because it has to pass the pool along. Holding a
+handle is not the same as interpreting the database's error vocabulary. What it
+must not contain is `sql.ErrNoRows` or anything from `pgconn`.
+
+## Why not infer it from the value
+
+The tempting shortcut is `if t.ID == 0` in the handler. Rejected for the same
+reason as matching on an error's message text instead of its SQLSTATE
+(`Go.md` §11).
+
+Zero is what you get from a row that wasn't found — and also from a field that
+was never scanned, a NULL column, or a struct nobody populated. The signal is
+indistinguishable from an accident. `sql.ErrNoRows` is the database *telling* you
+the query matched nothing, and cannot be produced by anything else.
+
+It also carries a hidden dependency: the check only works because `id` is
+`GENERATED ALWAYS AS IDENTITY` starting at 1. Nothing records that, and if the id
+scheme ever changed the check would break silently.
+
+**Do not reconstruct downstream what was known upstream.** The store saw
+`ErrNoRows`; throwing that away and having the handler guess from a zero field is
+strictly worse information.
+
+## This pattern was already here
+
+`InsertTransfer` has done exactly this since step 3, without it being named:
+
+| | database signal | caught in | handler sees |
+|---|---|---|---|
+| `InsertTransfer` | SQLSTATE `23505` | `store.go` | `replayed = true` → 200 |
+| `GetTransfer` | `sql.ErrNoRows` | `store.go` | `found = false` → 404 |
+| `GetBalance` | `sql.ErrNoRows` | `store.go` | `found = false` → 404 |
+
+The handler's `err != nil` check means one thing in all three: **something
+genuinely broke.** Every expected-but-unusual outcome has already been converted
+to a bool before it arrives.
+
+## The other axis: validation is not error translation
+
+Worth separating, because both live in the handler's first thirty lines and they
+are not the same thing.
+
+| | validation | error translation |
+|---|---|---|
+| when | before any query | after a query |
+| input | the decoded request | a `database/sql` or `pgconn` error |
+| lives in | handler | store |
+| examples | `from != to`, `amount > 0` | `23505`, `sql.ErrNoRows` |
+
+Validation belongs in the handler because it is a statement about **intent**, and
+the database cannot see intent. A self-transfer — `from_account_id` equal to
+`to_account_id` — violates no integrity rule whatsoever: two entries, real
+accounts, positive amount, sums to zero. `reconcile` would pass it. It is a
+well-formed record of nothing happening, and only the layer that knows what a
+client meant can reject it.
+
+## What `GetBalance` needs that `GetTransfer` doesn't
+
+`SUM` over zero rows returns **NULL**, not 0, and NULL will not scan into an
+`int64`. Hence `COALESCE(SUM(amount), 0)`.
+
+More importantly, the aggregate always returns a row, so it produces no
+`ErrNoRows` and cannot tell you whether the account exists. An account that was
+never created and an account with no entries are indistinguishable — both would
+report a balance of 0. So the existence check is a separate query:
+
+```sql
+SELECT 1 FROM accounts WHERE id = $1        -- ErrNoRows → found = false
+SELECT COALESCE(SUM(amount), 0) FROM entries WHERE account_id = $1
+```
+
+`SELECT 1` because the question is only whether the row exists; the presence of
+a row *is* the answer, and no column needs reading.
+
+**Two statements, and this is not the check-then-insert mistake.** That pattern
+is dangerous because the check informs a **write**, and the window between them
+is where another writer changes the world the write lands on. Here both
+statements are reads. Nothing is decided and then acted upon. If an account is
+created between them, the worst case is a balance that was accurate a
+millisecond ago — true of any balance the instant it is sent.
+
+The real cost is smaller and worth naming: the two reads happen in separate
+implicit transactions and so see slightly different snapshots. One transaction
+around both would fix it. Named in the README.
+
+## What it costs
+
+Every read function grows a third return value, and every call site grows a
+second `if`. The alternative is a sentinel error of the project's own —
+`ledger.ErrNotFound` — which reads more naturally at the call site but puts
+"not found" back in the error channel, where the whole argument above says it
+does not belong.
+
+---
+
+# 0007 — The currency whitelist exists in two places, on purpose
+
+**Applies to:** `migrations/0001_init.sql`, `internal/httpapi/server.go`
+
+## The decision
+
+The allowed currencies are written down twice:
+
+```sql
+currency CHAR(3) NOT NULL
+    CONSTRAINT accounts_currency_allowed
+    CHECK (currency IN ('SGD', 'USD', 'EUR'))
+```
+
+```go
+var allowedCurrencies = map[string]bool{"SGD": true, "USD": true, "EUR": true}
+```
+
+One `CHECK` per table — `accounts`, `transfers`, `entries` — because all three
+are independently writable and a constraint on one says nothing about the others.
+
+## Why the constraint cannot be the only one
+
+Obvious, and already measured. `Notes.md` §10, experiment 2: correct Go, dropped
+constraint, fifty duplicate transfers and not one error. The application only
+ever handled the *rejection*; it never produced one.
+
+The same applies here. A migration, a psql session, a `COPY`, a second service —
+none of them run this Go. If the list lives only in the application, then
+whatever wrote `'xyz'` into the column simply did not consult it.
+
+## Why the map is not redundant
+
+It turns a 500 into a 400. Without it, a bad currency reaches the `CHECK`, comes
+back as a generic error, and the handler reports an internal failure for what is
+plainly a malformed request. The database gives the guarantee; the handler gives
+a usable answer.
+
+## Why the duplication is the safe kind
+
+`Notes.md` §6 says the principle is not "never duplicate" but **one fact, one
+authoritative home**. The database is unambiguously the authority here, and that
+settles which direction drift can go.
+
+If the two lists disagree, the map rejects a currency the database would have
+accepted — a false 400. Annoying, immediately visible, harmless. The reverse
+drift is impossible: anything the map wrongly admits still meets the `CHECK`.
+
+That is a strictly better position than the `response_body` duplication already
+accepted in 0002, where both copies are load-bearing.
+
+## What was rejected
+
+**Generating the migration from the Go list.** Removes the drift and buys a build
+step, a generated file, and a `go generate` most readers will not run. Wrong
+trade at this size.
+
+**A `currencies` table with a foreign key from each currency column.** This is
+the right answer for a real system: one authoritative home, adding a currency is
+an `INSERT` rather than a migration and a deploy, and the handler either queries
+it or caches it at startup. It costs a query per request or a cache that can go
+stale. Out of scope, and named in the README rather than left to look like an
+oversight.
+
+## What it costs
+
+Adding a currency requires editing two files and running a migration. Whoever
+does it must know the second place exists — which is what this section is for.

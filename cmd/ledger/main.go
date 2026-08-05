@@ -2,9 +2,11 @@ package main
 
 import (
 	"database/sql"
-	_ "github.com/jackc/pgx/v5/stdlib"
-	"github.com/xylonc/Go-Payment-Ledger/internal/ledger"
 	"log"
+	"net/http"
+
+	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/xylonc/Go-Payment-Ledger/internal/httpapi"
 )
 
 func main() {
@@ -18,15 +20,10 @@ func main() {
 		log.Fatal(err)
 	}
 
-	entries := []ledger.Entry{
-		{AccountID: 1, Amount: -500},
-		{AccountID: 2, Amount: 500},
-	}
+	srv := httpapi.NewServer(db)
 
-	response, err := ledger.InsertTransfer(db, "test-key-1", "SGD", 500, entries)
-	if err != nil {
+	log.Println("listening on :8080")
+	if err := http.ListenAndServe(":8080", srv.Routes()); err != nil {
 		log.Fatal(err)
 	}
-
-	log.Println("Response:", response)
 }
