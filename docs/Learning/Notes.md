@@ -59,6 +59,9 @@ valid and still sums to zero. Double-entry is just the two-leg case.
   because there is no variable that could differ. Hard rule 7 enforced by
   construction rather than by a check.
 
+  That is a statement about *this* code, not about the database. §9 records why
+  the guarantee belongs in a constraint instead, and what it would take.
+
 ---
 
 ## 4. The two mechanisms, and why both
@@ -288,6 +291,18 @@ home.** A deliberate copy is fine: `response_body` repeats the id and amount as
 text on purpose, because byte-identical replay matters more than avoiding the
 repetition. The bad kind is duplication nobody decided on.
 
+**A worked example of it going wrong.** The currency whitelist lives in the
+schema and in a Go map, and decision 0007 argued that drift could only ever go
+one direction — the map rejecting something the database would accept, a
+harmless false 400. That argument assumed the schema's list is a superset of the
+map's. It currently isn't: the migration says `MYR` where the map says `EUR`, so
+`EUR` passes the map and is then rejected by the `CHECK`, producing exactly the
+500 the map exists to prevent.
+
+The lesson is not "the duplication was wrong." It is that **"drift can only go
+one way" is a claim about a specific pair of values, not a property the design
+confers.** Nothing checks it, and nothing can while the fact lives in two files.
+
 ---
 
 ## 7. Connection pool as a correctness concern
@@ -308,6 +323,11 @@ no error in the logs and a healthy-looking process.
 
 This is why rollback-on-every-exit-path is reflex, not judgement — and why the
 replay path in §5 rolls back *before* it asks the pool for anything else.
+
+**An open cursor does the same thing.** `db.Query` returns a handle to a result
+set still on the server, and it holds a connection until closed — which is why
+`defer rows.Close()` sits immediately after the error check, for the same reason
+`defer tx.Rollback()` does. `Go.md` §30.
 
 ---
 
@@ -376,27 +396,112 @@ deliberately broken implementation, and at a deliberately broken schema.
 
 ## 9. What `reconcile` can and cannot catch
 
-**Can:** later divergence. A manual `UPDATE` in psql to "fix" something, a
-reversal path that posts one leg and dies, a migration that touches money rows.
-Editing one entry breaks the group sum and reconcile exits non-zero.
+Two checks, because one invariant does not imply the other.
 
-**Cannot:** a transfer that was wrong from the start. Buggy code writing −5000
-and +5000 sums to zero perfectly happily. Wrong amount, wrong account, fraud —
-all invisible.
+```sql
+-- 1. entries that do not cancel
+SELECT transfer_id, SUM(amount)
+FROM entries GROUP BY transfer_id HAVING SUM(amount) <> 0;
 
-**Also cannot: duplicates.** §10's second experiment produced fifty transfer
-rows for one idempotency key. Every one of them was internally perfect — two
-entries, summing to zero — so `reconcile` returns nothing and exits clean while
-the payer has been charged fifty times.
+-- 2. transfers with no entries at all
+SELECT t.id FROM transfers t
+WHERE NOT EXISTS (SELECT 1 FROM entries e WHERE e.transfer_id = t.id);
+```
 
-That is worth stating plainly because it is easy to assume the reconcile command
-is a backstop for idempotency. It is not. **Duplication is not incoherence.**
-Only the `UNIQUE` constraint sees it, and only at the moment of writing; there is
-no after-the-fact check that recovers it.
+`HAVING` filters *groups*; `WHERE` filters *rows*. `WHERE` runs before `GROUP BY`
+exists, so `SUM(amount)` is not available to it — Postgres rejects the attempt.
+That ordering is not incidental here: it is the same point as §2 and decision
+0001, that a single entry cannot be checked in isolation.
 
-This is a limit of any check internal to the system, not a flaw specific to this
-design. Real reconciliation compares against an **external source of truth**.
-This project deliberately does not, and the README says so.
+### Why the second query exists
+
+The first one structurally cannot see what the second catches.
+
+`GROUP BY transfer_id` emits one row per group **that has rows**. Delete every
+entry belonging to transfer 7 and there is no group 7, so `HAVING` never
+evaluates against it. Not "the sum comes out wrong" — there is no sum, no row,
+and nothing to filter. The transfer is invisible to the check entirely.
+
+One statement produces it:
+
+```sql
+DELETE FROM entries WHERE transfer_id = 7;
+```
+
+The foreign key stops you deleting a *transfer* that still has entries. It says
+nothing about deleting the entries and leaving the transfer. What remains is a
+row asserting that $5 moved, with no record of it moving, and a
+`GET /transfers/7` that answers cheerfully.
+
+**"Every group sums to zero" and "every transfer has a group" are separate
+statements.** A database can satisfy the first while violating the second.
+
+Neither is expressible as a `CHECK`, which is what `reconcile` is for — it is the
+home for invariants the schema cannot state. The zero-sum rule is about a set of
+rows, and `CHECK` sees one. The entry-less rule is momentarily false inside
+*every* legitimate write, since the transfer row must exist before its entries
+can reference it; enforcing it would need a deferred constraint trigger firing at
+commit.
+
+### Can: later divergence
+
+A manual `UPDATE` in psql to "fix" something, a reversal path that posts one leg
+and dies, a migration that touches money rows, a `DELETE` that strips a
+transfer's entries. Any of these breaks one of the two checks and reconcile exits
+non-zero.
+
+### Cannot: a transfer that was wrong from the start
+
+Buggy code writing −5000 and +5000 sums to zero perfectly happily. Wrong amount,
+wrong account, fraud — all invisible.
+
+### Cannot: duplicates
+
+§10's second experiment produced fifty transfer rows for one idempotency key.
+Every one of them was internally perfect — two entries, summing to zero — so both
+checks return nothing and the command exits clean while the payer has been
+charged fifty times.
+
+Worth stating plainly because it is easy to assume the reconcile command is a
+backstop for idempotency. It is not. **Duplication is not incoherence.** Only the
+`UNIQUE` constraint sees it, and only at the moment of writing; there is no
+after-the-fact check that recovers it.
+
+### Cannot: currency disagreement — and why that is deliberate
+
+Both tables store `currency` independently, and nothing ties them together. A
+transfer row saying `500 SGD` can carry entries saying `-500 USD / +500 USD`.
+Sums to zero, every foreign key and `CHECK` satisfied, both queries above silent.
+
+Today `store.go` makes that unrepresentable by construction — the entries loop
+passes the transfer's own `currency` variable, so there is no variable that could
+differ (§3). But §10's experiment 2 is exactly the demolition of that reasoning:
+correct Go is not a guarantee, and a migration or a psql session has never read
+the loop.
+
+It was still left out of `reconcile`, because unlike the two checks above, this
+one **can** be a constraint — a composite foreign key from `entries
+(transfer_id, currency)` to a `UNIQUE (id, currency)` on `transfers` rejects the
+mismatched entry at write time, against every writer. Adding it here instead
+would be choosing detection over refusal, which is the trade this whole project
+argues against.
+
+**The test for whether something belongs in `reconcile` is not "is it important"
+but "can the schema refuse it".** Decision 0008.
+
+### Detection, never repair
+
+The command reports and exits. Correcting a ledger means posting reversing
+entries, which is a business decision about what *should* have happened — not
+something a smoke detector gets to make alone.
+
+### The limit is structural, not a flaw in this design
+
+Every check here is internal to the system, and an internal check can only ever
+compare the system against itself. Real reconciliation compares against an
+**external source of truth** — a bank statement, a card network file. This
+project deliberately does not, and the README says so rather than letting the
+command's name oversell it.
 
 ---
 
@@ -511,6 +616,9 @@ Worth noting the cleanup ran `DELETE` on `entries`, which is legal only because
 migration `0002` does not exist yet. Once the append-only trigger lands, this
 experiment becomes unrepeatable without disabling it.
 
+That same `DELETE` is now doing double duty: it is also the corruption §9's
+second check exists to catch, and the one test 4 will use.
+
 ### The conclusion
 
 Two jobs that are easy to conflate until you remove one at a time:
@@ -542,3 +650,101 @@ committed; the rest were rejected outright.
 
 Already named in the README as "IDs are unique but not gapless". This is the
 receipt.
+
+---
+
+## 11. Verifying `reconcile` — four runs, two of which mattered
+
+*(6 August)*
+
+The command was exercised against a real database immediately after being
+written, before anything was claimed about it in the docs. Four runs:
+
+| # | corruption applied | output | exit |
+|---|---|---|---|
+| 1 | `UPDATE 0` — none took | no discrepancies found | 0 |
+| 2 | one entry, −500 → −400 | `transfer 34 entries sum to 100, want 0` | **1** |
+| 3 | entry restored to −500 | no discrepancies found | 0 |
+| 4 | `DELETE 2` — both entries removed | `transfer 34 has no entries` | **1** |
+
+### Run 1 was a false pass, and it looked identical to a real one
+
+The first corruption targeted `transfer_id = 1`, which did not exist — the
+database had been dropped and recreated, and the surviving transfer was id 34.
+Postgres reported `UPDATE 0` and changed nothing. Reconcile then correctly
+reported a clean ledger.
+
+Nothing about the reconcile output distinguished this from a working check. It
+printed the success line and exited 0, which is exactly what it prints when it
+is doing its job — **and exactly what a version with `clean` hardcoded to `true`
+would have printed.** Two runs had now gone green and neither had executed
+`clean = false` even once.
+
+The tell was `UPDATE 0` in the psql output, not anything reconcile said. Same
+shape as the `(cached)` false pass in §10: the signal that the experiment did not
+happen lived outside the thing being tested.
+
+**A green run is not evidence.** It is the absence of evidence, and the two are
+easy to confuse when the output is a reassuring sentence.
+
+### Run 2 — the sum check firing
+
+```
+psql: UPDATE 1
+transfer 34 entries sum to 100, want 0
+exit 1
+```
+
+`-400 + 500 = 100`. The reported figure is the predicted one, which checks the
+arithmetic and not merely the plumbing — a check that fired with the wrong number
+would be a different bug wearing the same output.
+
+This is the first execution of `clean = false` in the program's history, and the
+first time the exit code has been anything but 0.
+
+### Run 3 — recovery
+
+Entry restored, clean again, exit 0. Worth running rather than assuming: it
+rules out a check that latches, reporting failure once it has seen one.
+
+### Run 4 — the entry-less check firing, and the first check staying silent
+
+```
+psql: DELETE 2
+transfer 34 has no entries
+exit 1
+```
+
+**One line, not two.** That absence is the actual result.
+
+With both entries deleted, `GROUP BY transfer_id` emits no group for transfer 34,
+so the sum check has nothing to filter and reports nothing — while a transfer row
+still asserts that $5 moved. Had `reconcile` shipped with only the zero-sum
+query, this corruption would have been invisible and the command would have
+exited 0.
+
+§9 argues that from the structure of `GROUP BY`. This is the argument executed.
+
+### Cleanup, and an ordering that keeps recurring
+
+```sql
+DELETE FROM transfers WHERE id = 34;
+```
+
+Legal only because the entries were already gone. Same foreign key ordering as
+§10's cleanup — children before parents — and the third time this project has run
+into it.
+
+Also the second time a deliberate `DELETE` on `entries` has been load-bearing.
+Both become illegal once migration `0002` lands, so the trigger should go in
+after test 4 exists to automate what these four runs did by hand.
+
+### What this establishes and what it does not
+
+Established: both checks can fail, both can pass, the exit code takes both values,
+and the sum is computed correctly.
+
+Not established: any of it stays true. These runs are unrepeatable by anyone else
+and will not run again unless someone types them. That is test 4's job — and the
+reason test 4 matters more than the other three is that run 1 has already
+demonstrated how comfortable a false pass looks here.

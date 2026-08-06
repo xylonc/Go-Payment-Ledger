@@ -670,6 +670,25 @@ drift is impossible: anything the map wrongly admits still meets the `CHECK`.
 That is a strictly better position than the `response_body` duplication already
 accepted in 0002, where both copies are load-bearing.
 
+## The claim above is currently false
+
+Recorded because it is more useful than quietly fixing it.
+
+`migrations/0001_init.sql` allows `('SGD', 'USD', 'MYR')`. The Go map allows
+`SGD`, `USD`, `EUR`. So the two lists have drifted in **both** directions at
+once: `EUR` passes the map and is then rejected by the `CHECK`, producing exactly
+the 500 the map exists to prevent; `MYR` would be accepted by the database and
+rejected by the map.
+
+The argument in the section above is not wrong — it assumed the schema's list is
+a superset of the map's, and once that assumption breaks, so does the guarantee.
+Which is the real lesson: "drift can only go one way" is a claim about a
+*specific pair of lists*, not a property the design confers for free. Nothing
+checks it. Nothing can, while the fact lives in two files.
+
+Fix: correct the migration to `EUR` and recreate the database. `0001` has only
+ever run on one laptop, so there is no `0002` to write for this.
+
 ## What was rejected
 
 **Generating the migration from the Go list.** Removes the drift and buys a build
@@ -687,3 +706,193 @@ oversight.
 
 Adding a currency requires editing two files and running a migration. Whoever
 does it must know the second place exists — which is what this section is for.
+
+---
+
+# 0008 — What `reconcile` checks, and where the checks live
+
+**Applies to:** `internal/ledger/reconcile.go`, `cmd/reconcile/main.go`
+
+**Status:** Both checks observed firing against deliberately
+corrupted data and staying silent against clean data, with the exit code checked
+at both values. `Notes.md` §11. Test 4 automates this.
+
+## The decision
+
+`reconcile` is a second binary. It runs two checks, prints what they found, and
+exits non-zero if either found anything. It repairs nothing.
+
+```go
+func Unbalanced(db *sql.DB) ([]Discrepancy, error)
+func TransfersWithoutEntries(db *sql.DB) ([]int64, error)
+```
+
+```sql
+-- 1. entries that do not cancel
+SELECT transfer_id, SUM(amount)
+FROM entries GROUP BY transfer_id HAVING SUM(amount) <> 0;
+
+-- 2. transfers with no entries at all
+SELECT t.id FROM transfers t
+WHERE NOT EXISTS (SELECT 1 FROM entries e WHERE e.transfer_id = t.id);
+```
+
+## Why the second check is not optional
+
+The first query cannot see the corruption the second one catches, and the reason
+is structural rather than incidental. `GROUP BY transfer_id` emits one row per
+group *that has rows*. A transfer whose entries have all been deleted produces no
+group, so `HAVING` never evaluates against it. It is not that the sum comes out
+wrong — there is no sum, and no row, and nothing to filter.
+
+The corruption is reachable today with one statement:
+
+```sql
+DELETE FROM entries WHERE transfer_id = 7;
+```
+
+The foreign key prevents deleting a transfer that still has entries. It says
+nothing about deleting the entries and leaving the transfer. What remains is a
+row asserting that $5 moved, with no record of it moving, and a
+`GET /transfers/7` that answers cheerfully.
+
+**Two checks, because one invariant does not imply the other.** "Every group sums
+to zero" and "every transfer has a group" are separate statements, and a system
+can satisfy the first while violating the second.
+
+## Why this cannot be a constraint
+
+`CHECK` sees one row. The zero-sum rule is about a *set* of rows, so there is no
+declarative form of it — which is precisely what `reconcile` is for. It is the
+home for invariants the schema cannot express.
+
+The entry-less check is in the same category but for a different reason. "Every
+transfer has at least one entry" is momentarily false inside *every* legitimate
+write: the transfer row must exist before its entries can reference it. Enforcing
+it would need a deferred constraint trigger firing at commit — real machinery for
+a case that only arises from tampering.
+
+## Why currency agreement was considered and rejected
+
+Both tables store `currency` independently. Nothing ties them together, so a
+transfer row saying `500 SGD` can carry entries saying `-500 USD / +500 USD`. It
+sums to zero. Every foreign key and every `CHECK` is satisfied. Both checks above
+pass it.
+
+Today `store.go` makes this unrepresentable by construction — the entries loop
+passes the transfer's own `currency` variable, so there is no variable that could
+differ. But experiment 2 already demolished that class of reasoning: correct Go
+code is not a guarantee, and a migration or a psql session has never read the
+loop.
+
+So the exposure is real. It was still rejected **as a reconcile check**, because
+unlike the two above, this one *is* expressible declaratively:
+
+```sql
+ALTER TABLE transfers ADD UNIQUE (id, currency);
+ALTER TABLE entries ADD FOREIGN KEY (transfer_id, currency)
+    REFERENCES transfers (id, currency);
+```
+
+A composite foreign key rejects the mismatched entry at the moment of writing,
+against every writer, including psql.
+
+Putting it in `reconcile` instead would be choosing after-the-fact detection over
+a guarantee the database can hold — the same trade this project spends its entire
+idempotency argument rejecting. **The test for whether something belongs in
+`reconcile` is not "is it important" but "can the schema refuse it".**
+
+Not built yet. Named here so that its absence is a decision rather than an
+oversight.
+
+## Why the SQL lives in `internal/ledger`
+
+`cmd/reconcile` speaks CLI — `log`, `os.Exit`, printing. `internal/ledger` speaks
+SQL. Same boundary that keeps `pgconn` out of `httpapi` (0006), applied to a
+third caller.
+
+The concrete payoff is test 4. With the queries in `internal/ledger`, the test
+calls the functions directly and asserts on the returned slices, alongside
+`store_test.go`. With them in `main`, the only way to test the command is to
+build the binary, run it as a subprocess and inspect its exit code.
+
+`main` is left with: open the pool, call two functions, print, choose a number.
+
+## The return types are different on purpose
+
+`Unbalanced` returns `[]Discrepancy` — a two-field struct, because the sum is
+worth reporting. `transfer 7 entries sum to -500, want 0` tells someone at 3am
+which direction the books are off and by how much; `transfer 7` does not.
+
+`TransfersWithoutEntries` returns `[]int64`. There is one value per result and no
+second field to carry, so a struct would be a field wearing a costume.
+
+**A map was rejected.** `map[int64]int64` fits the first case exactly, and Go
+deliberately randomises map iteration order — so running `reconcile` twice on the
+same broken database would print the same discrepancies in two different orders.
+For output someone diffs or pastes into a ticket, that is a real cost for no gain.
+A slice has a fixed order. (The order itself is whatever Postgres returns, which
+is its own non-guarantee; `ORDER BY transfer_id` is the honest fix if it ever
+matters.)
+
+## Exit codes
+
+Three outcomes, two codes:
+
+| situation | meaning | exit |
+|---|---|---|
+| a query failed | the check did not run — nothing is known about the ledger | non-zero |
+| ran, found rows | the check ran, the books are broken | non-zero |
+| ran, no rows | the check ran, everything balances | 0 |
+
+CI only distinguishes zero from non-zero, so the first two collapse. The
+*messages* must not: "could not reach the database" and "eight transfers do not
+balance" call for entirely different reactions, and only the text carries that.
+
+A failed query is therefore an `error` return, handled with `log.Fatalf` at the
+call site. Discrepancies are not errors — they are the successful result of a
+check that had something to report. Same separation as `found` in 0006: the error
+channel means *something broke*, and the answer travels beside it.
+
+## Both checks run before anything exits
+
+`log.Fatal` exits immediately. Using it for discrepancies would mean the first
+check's findings suppress the second's, and whoever is fixing the ledger
+discovers the second problem only after fixing the first and re-running.
+
+So each loop sets a `clean` flag and the exit decision happens once, at the end.
+Adding a third check later touches neither the flag nor the ending.
+
+## The mistake this had while being written
+
+The first version declared `clean := true` and never assigned `false` anywhere.
+It compiled, ran, and exited 0 on every possible input including a completely
+corrupted ledger.
+
+**A value that cannot vary carries no information.** Fourth instance:
+
+| | the thing that could not vary |
+|---|---|
+| 0001 | `-amount + amount`, always zero |
+| 0004 | a hardcoded key, so every goroutine replays |
+| 0005 | `true` on both paths, so the bool is a constant |
+| 0008 | `clean` never set false, so the exit code is a constant |
+
+Worth noting what would and would not have caught it. Not the compiler, not
+`go vet`, and not a run against a healthy database — which exits 0 and looks
+exactly right. Only test 4, against a deliberately corrupted database, can
+distinguish a working check from a constant. Which is the argument for test 4
+in one sentence.
+
+## What it costs
+
+Two queries per run over the full `entries` and `transfers` tables, with no
+index support for either. Fine at this size, and `reconcile` is deliberately not
+in the request path — it is a cron job or a CI step. At volume both would need
+scoping to a time window, which introduces the question of what the window's
+lower bound means and whether anything older is ever re-checked. Not answered
+here.
+
+The command also cannot repair. Correcting a ledger means posting reversing
+entries, which is a business decision about what *should* have happened — not
+something a detector should decide alone.

@@ -2450,3 +2450,223 @@ deliberate, not an oversight: the database is authoritative and the map exists t
 turn a 500 into a 400. If they drift, the map rejects something the schema would
 have accepted — a visible, harmless false 400 — and the reverse cannot happen.
 Decision 0007.
+
+
+---
+
+## 30. Reading many rows — cursors, and returning a set
+
+§14 covered `QueryRow` (exactly one row) and `Exec` (none). The third shape is
+`Query`, for when the answer is a set whose size you don't know in advance.
+
+```go
+rows, err := db.Query(`
+	SELECT transfer_id, SUM(amount)
+	FROM entries
+	GROUP BY transfer_id
+	HAVING SUM(amount) <> 0`)
+if err != nil {
+	return nil, fmt.Errorf("query unbalanced transfers: %w", err)
+}
+defer rows.Close()
+```
+
+### `*sql.Rows` is a cursor, not a list
+
+The name misleads slightly. `Query` does not return the rows — it returns a
+handle to a result set **still sitting on the server**, which you walk one row at
+a time. Nothing is in memory until you ask for it.
+
+That is why `Scan` works identically to the `QueryRow` version: you are scanning
+whichever row the cursor is currently parked on.
+
+Python's `cursor.fetchall()` gives you a list; `cursor` itself is closer to this.
+The C analogy is a `FILE *` — a position in something you read forward through,
+not the contents.
+
+### The loop
+
+```go
+var bad []Discrepancy
+
+for rows.Next() {
+	var d Discrepancy
+	if err := rows.Scan(&d.TransferID, &d.Sum); err != nil {
+		return nil, fmt.Errorf("scan unbalanced row: %w", err)
+	}
+	bad = append(bad, d)
+}
+
+if err := rows.Err(); err != nil {
+	return nil, fmt.Errorf("iterate unbalanced rows: %w", err)
+}
+return bad, nil
+```
+
+`rows.Next()` advances the cursor and reports whether there was anything to
+advance to. One pass of the body = one row. It returns `false` when the rows run
+out.
+
+**And also when something breaks mid-stream.** A dropped connection, a decode
+failure — both end the loop exactly the way running out of rows does. From inside
+the loop the two are indistinguishable.
+
+### `rows.Err()` is not optional
+
+That ambiguity is what the check after the loop is for. Skip it and a truncated
+result set returns a short slice with a **nil error**: reconcile reports two
+broken transfers when there were nine, or reports a clean ledger having never
+read it.
+
+Same failure family as §28's assigned-and-never-checked `err` — not a crash, a
+wrong answer delivered confidently. Worse here, because the wrong answer is
+"everything is fine."
+
+### `defer rows.Close()`
+
+An open cursor holds a connection out of the pool, exactly as an open transaction
+does (`Notes.md` §7). Leak enough and the next query waits forever with nothing
+in the logs.
+
+Placed immediately after the error check, for §13's reason: `rows` is nil if
+`Query` failed, and putting the `defer` on the very next line makes an early
+`return` between the two impossible by construction.
+
+(`Close` is idempotent and the loop's normal exit closes the cursor anyway. The
+`defer` is for the paths that leave early — every `return` inside the loop.)
+
+### The zero value of a slice is `nil`
+
+```go
+return nil, fmt.Errorf(...)
+```
+
+Not `[]int64{-1}`, not `[]Discrepancy{}`. §8's rule unchanged: on failure every
+non-error return is its zero value, and for a slice that is `nil`.
+
+A sentinel like `-1` would be the slice version of `return "could not begin", err`
+— a real, printable value sitting in a slot the caller is meant to ignore. `nil`
+is safe in a way the sentinel isn't: `len(nil)` is 0 and ranging over it does
+nothing, so even a caller who skips the error check sees "no results" rather than
+a phantom one.
+
+`var bad []Discrepancy` starts as nil, and `append` on a nil slice allocates on
+first use. So the empty-result path returns nil without any special handling —
+the same value as the error path, which is fine, because the error is what
+distinguishes them.
+
+### Returning a set: slice of structs
+
+Two values per result and only one element type available. §4's answer:
+
+```go
+type Discrepancy struct {
+	TransferID int64
+	Sum        int64
+}
+```
+
+Scan straight into the fields — `&d.TransferID` is the address of a field, no
+different from the address of a plain variable (§14). `append` then copies the
+struct into the slice, so reusing one `d` across iterations would not corrupt
+earlier elements; declaring it inside the loop is tidiness, not correctness.
+
+**Exported fields**, because `cmd/reconcile` is a different package and has to
+read them to print them (§2). The type is exported for the same reason —
+unlike `transferResponse`, which nothing outside `package ledger` names.
+
+**One field is not a struct.** `TransfersWithoutEntries` returns `[]int64`. A
+single-field struct carries exactly what the field carries, and costs every call
+site a longer expression. Add the struct when a second field appears.
+
+### Why not a map
+
+`map[int64]int64` fits the id-to-sum case exactly, and is wrong:
+
+**Go randomises map iteration order deliberately** (§5). Not "unspecified" —
+actively randomised at the start of every `range`, so that nobody can accidentally
+depend on an order that a future runtime change would break.
+
+For a command whose output gets diffed or pasted into a ticket, printing the same
+discrepancies in a different order each run is a real cost. A slice is indexed;
+its order is fixed by `append`.
+
+Worth being precise about what's ordered, since the two get conflated: the
+**struct** is one result and has nothing to order. The **slice** is the
+collection, and it is the slice that a map would have replaced.
+
+(For contrast: Python dicts have preserved insertion order since 3.7. The
+"dicts are unordered" instinct is out of date there and correct — emphatically —
+in Go.)
+
+The order you actually get is whatever Postgres returns, which is its own
+non-guarantee. `ORDER BY transfer_id` is the honest fix if stable output ever
+matters.
+
+---
+
+## 31. Exit codes
+
+A CLI's return value to the shell is an integer: 0 succeeded, anything else
+didn't. `make`, CI, and `&&` all branch on it, and nothing reads your log lines.
+
+```go
+if !clean {
+	os.Exit(1)
+}
+```
+
+**Falling off the end of `main` exits 0.** So `os.Exit(0)` as a last line says
+something already true. Most Go omits it.
+
+### `os.Exit` does not run deferred functions
+
+The one thing worth knowing. `defer db.Close()` is skipped entirely.
+
+Harmless in a process about to die — the OS reclaims the socket — but the habit
+generalises badly, because it also skips flushing buffers and removing temp
+files. If you need both cleanup and a non-zero code, the idiom is `main` calling
+a `run() error` and exiting on its result.
+
+`log.Fatal` is `log.Print` plus `os.Exit(1)`, so it has the same property, plus
+one more consequence: **it stops immediately.** Use it where there is genuinely
+nothing left to do — the database won't open, a check couldn't run. Using it to
+report a *finding* means the first finding suppresses everything after it, and
+whoever is fixing the problem discovers the second one only after fixing the
+first and re-running.
+
+The shape for a command with several checks:
+
+```go
+clean := true
+
+for _, d := range unbalanced {
+	log.Printf("transfer %d entries sum to %d, want 0", d.TransferID, d.Sum)
+	clean = false
+}
+// further checks, same pattern
+
+if !clean {
+	os.Exit(1)
+}
+log.Println("reconcile: no discrepancies found")
+```
+
+Each check reports and lowers the flag; the exit decision happens once. A third
+check touches neither the flag nor the ending.
+
+The success line sits *after* the exit check rather than in an `else` — if
+`os.Exit` fires, nothing below it runs, so there is no branch to write.
+
+**Print something on success.** A command that exits silently is
+indistinguishable from one that didn't run.
+
+### The bug this shape had
+
+`clean := true`, never assigned `false`. Compiled, ran, exited 0 on every
+possible input including a fully corrupted database.
+
+Fourth appearance of the same structural mistake — see decision 0008's table.
+Nothing catches it: not the compiler, not `go vet`, and not a run against a
+healthy database, which exits 0 and looks exactly right. Only a run against a
+deliberately broken one can tell a working check from a constant.

@@ -31,6 +31,11 @@ type Transfer struct {
 	CreatedAt time.Time
 }
 
+type Discrepancy struct{
+	TransferID 	int64
+	Sum 		int64
+}
+
 func InsertTransfer(db *sql.DB, idempotencyKey string, currency string, amount int64, entries []Entry) (string, bool, error) {
 	tx, err := db.Begin()
 	if err != nil {
@@ -135,6 +140,8 @@ func GetBalance(db *sql.DB , accountID int64) (int64, bool, error){
 	if err != nil {
 		return 0, false, fmt.Errorf("check account %d exists: %w", accountID, err)
 	}
+	//coalesce(a,b) returns b if a is null
+	//summing something with no rows gives null , we want give back 0 not null  
 	err = db.QueryRow(`SELECT COALESCE(SUM(amount),0) FROM entries WHERE account_id = $1`,
 		accountID,
 	).Scan(&sum)
@@ -144,3 +151,56 @@ func GetBalance(db *sql.DB , accountID int64) (int64, bool, error){
 
 	return sum, true, nil
 }
+
+func Unbalanced(db *sql.DB) ([]Discrepancy, error) {
+	rows , err := db.Query(`
+		SELECT transfer_id, SUM(amount)
+		FROM entries
+		GROUP BY transfer_id
+		HAVING SUM(amount) <> 0 
+	`)
+	//HAVING is for groups WHERE is for rows
+	if err != nil {
+		return nil , fmt.Errorf("query unbalanced transfers: %w", err)
+	}
+	defer rows.Close()
+
+	var bad []Discrepancy
+	for rows.Next() {
+		var d Discrepancy
+		if err := rows.Scan(&d.TransferID, &d.Sum); err!=nil {
+			return nil , fmt.Errorf("scan unbalanced row: %w", err)
+		}
+		bad = append(bad, d)
+	}
+
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate unbalanced rows: %w", err)
+	}
+	return bad, nil
+}
+
+func TransferNoEntries(db *sql.DB) ([]int64, error){
+	ids, err := db.Query(`
+		SELECT t.id FROM transfers t
+		WHERE NOT EXISTS (SELECT 1 FROM entries e WHERE e.transfer_id = t.id)`)
+	
+	if err != nil{
+		return nil, fmt.Errorf("query transfers without entries: %w", err)
+	}
+	defer ids.Close()
+
+	var bad []int64
+	for ids.Next() {
+		var t int64
+		if err := ids.Scan(&t); err!= nil {
+			return nil , fmt.Errorf("scan no entry transfer: %w", err)
+		}
+		bad = append(bad, t)
+	}
+	if err := ids.Err(); err != nil {
+		return nil, fmt.Errorf("iterate no entry transfers: %w", err)
+	}
+	return bad, nil
+
+} 
