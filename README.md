@@ -9,7 +9,7 @@ the fact.
 Working: the schema, `InsertTransfer` — which writes a transfer and its entries
 in one database transaction, stores the response body, and replays that stored
 body when the same idempotency key arrives again — the concurrency test that
-proves it, and all three HTTP endpoints.
+proves it, all three HTTP endpoints, and the `reconcile` command.
 
 A duplicate key comes back as SQLSTATE 23505, which the store catches and turns
 into a replay. The handler never sees the code; it sees a bool and picks a
@@ -19,6 +19,8 @@ status.
 POST /transfers                 Idempotency-Key header required
 GET  /transfers/{id}
 GET  /accounts/{id}/balance
+
+reconcile                       separate binary; exits non-zero on discrepancies
 ```
 
 `TestConcurrentIdempotency` fires 50 goroutines at one freshly generated
@@ -36,11 +38,18 @@ The test has been made to fail on purpose, twice and in two different ways, whic
 is the only way to know it is wired to anything. Results in
 `docs/Learning/Notes.md` §10.
 
-Not done: `ledger reconcile`, the append-only trigger on `entries`, and tests 2
-through 4. Until migration `0002` exists, nothing in the database prevents an
-`UPDATE` or `DELETE` on `entries`; append-only is currently a rule I am
-following, not one the database enforces. The handlers have no tests of their
-own yet — the coverage that exists is at the store layer.
+`reconcile` was verified the same way before anything was claimed about it: both
+checks observed firing against deliberately corrupted data and staying silent
+against clean data, with the exit code checked at both values. One of those runs
+was a false pass — the corrupting `UPDATE` matched no rows, and the output was
+indistinguishable from a working check. §11.
+
+Not done: the append-only trigger on `entries`, any insufficient-funds check, and
+tests 2 through 4. Until migration `0002` exists, nothing in the database prevents
+an `UPDATE` or `DELETE` on `entries`; append-only is currently a rule I am
+following, not one the database enforces. The handlers have no tests of their own
+yet, and neither does `reconcile` — the automated coverage that exists is at the
+store layer.
 
 ## Running it
 
@@ -50,6 +59,7 @@ psql ledger -f migrations/0001_init.sql
 psql ledger -c "INSERT INTO accounts (currency) VALUES ('SGD'), ('SGD');"
 
 go run ./cmd/ledger                    # starts the server on :8080
+go run ./cmd/reconcile                 # checks the books, exits 0 or 1
 go test ./... -race -count=1           # the concurrency test
 ```
 
@@ -65,9 +75,9 @@ curl -i -X POST localhost:8080/transfers \
   -d '{"from_account_id":1,"to_account_id":2,"amount":500,"currency":"SGD"}'
 ```
 
-First call returns `201 Created`. The second returns `200 OK` with the same
-`id`, the same `created_at`, and the same `Content-Length` — the bytes came out
-of `response_body`, not from rebuilding the JSON.
+First call returns `201 Created`. The second returns `200 OK` with the same `id`,
+the same `created_at`, and the same `Content-Length` — the bytes came out of
+`response_body`, not from rebuilding the JSON.
 
 Reading:
 
@@ -76,6 +86,20 @@ curl -i localhost:8080/transfers/1          # 200, or 404 if no such transfer
 curl -i localhost:8080/accounts/1/balance   # 200, balance in minor units
 curl -i localhost:8080/transfers/banana     # 400, unparseable id
 ```
+
+Checking the books, including on purpose:
+
+```bash
+go run ./cmd/reconcile ; echo $?            # 0, and a success line
+
+psql ledger -c "UPDATE entries SET amount = -400 WHERE transfer_id = 1 AND amount < 0;"
+go run ./cmd/reconcile ; echo $?            # names transfer 1 and its sum, exits 1
+```
+
+`echo $?` is the point of that exercise. The log lines can be right while the
+exit code is wrong, and CI reads only the code. Check the `UPDATE 1` in psql's
+output too — an `UPDATE 0` means the corruption never landed and the clean result
+means nothing.
 
 ## Design
 
@@ -147,13 +171,12 @@ error, no row, no id, and no way for the code to tell "I just wrote this" from
 transfer would end up with four entries that sum to zero. Reconcile would pass.
 The failure is the mechanism.
 
-**The response body is stored, not rebuilt.** `transfers.response_body` holds
-the exact JSON the first caller received. Rebuilding it from the row on each
-retry would work until a deploy changed the response shape, at which point a
-retry of an older transfer returns different bytes than the original call did.
-That's re-rendering, not replaying. It's `TEXT` rather than `jsonb` because
-`jsonb` normalises whitespace and key order, and the promise here is about
-bytes.
+**The response body is stored, not rebuilt.** `transfers.response_body` holds the
+exact JSON the first caller received. Rebuilding it from the row on each retry
+would work until a deploy changed the response shape, at which point a retry of an
+older transfer returns different bytes than the original call did. That's
+re-rendering, not replaying. It's `TEXT` rather than `jsonb` because `jsonb`
+normalises whitespace and key order, and the promise here is about bytes.
 
 `created_at` comes from Postgres, so the body can't be built until the row
 exists. The insert writes an empty placeholder and updates it inside the same
@@ -166,8 +189,8 @@ drift apart. §0003.
 **`GET /transfers/{id}` does not serve `response_body`.** It queries the columns
 and builds a fresh response. That column has exactly one job — reproducing the
 bytes a particular POST caller received — and giving it a second job would couple
-two things that need to change independently. Change what a GET returns and
-you'd be editing an artifact that a week-old retry still has to match.
+two things that need to change independently. Change what a GET returns and you'd
+be editing an artifact that a week-old retry still has to match.
 
 **A retry is a status code, not a field.** `POST /transfers` returns 201 on a
 first write and 200 on a replay, with a byte-identical body either way. The
@@ -183,28 +206,42 @@ vocabulary. Same shape as the `23505` translation: expected-but-unusual outcomes
 become plain booleans at the storage boundary, and `err != nil` means one thing
 everywhere — something actually broke. §0006.
 
-## What reconcile can't see
+## What reconcile can and can't see
 
-`ledger reconcile` looks for transfers whose entries don't sum to zero, prints
-them, and exits non-zero so CI can run it.
+`reconcile` runs two checks, prints what they find, and exits non-zero so CI can
+run it. It repairs nothing.
 
-That catches incoherent posting by this service's own code: a reversal that
-wrote one leg and died, a manual `UPDATE` in psql, a migration that touched
-money rows. It does not catch a transfer that was recorded perfectly and should
-never have happened. Wrong amount, wrong account, fraudulent request — buggy
-code writing `-5000` and `+5000` balances exactly.
+The first looks for transfers whose entries don't sum to zero. The second looks
+for transfers with no entries at all — which the first structurally cannot see,
+because `GROUP BY transfer_id` emits no group for a transfer that has no rows to
+group. Delete both entries of a transfer and the sum check reports nothing while a
+row still asserts that money moved. Verified: that run produced one line of
+output, from the second check only. §11.
 
-**It also does not catch duplicates**, which is worth stating because it's the
+Together they catch incoherent posting by this service's own code: a reversal that
+wrote one leg and died, a manual `UPDATE` in psql, a migration that touched money
+rows. They do not catch a transfer that was recorded perfectly and should never
+have happened. Wrong amount, wrong account, fraudulent request — buggy code
+writing `-5000` and `+5000` balances exactly.
+
+**They also do not catch duplicates**, which is worth stating because it's the
 natural thing to assume a reconcile command would backstop. The constraint-dropped
 experiment above produced fifty transfers for one key, every one of them
 internally perfect. Reconcile finds nothing and exits clean while the payer is
 down fifty times the amount. Duplication is not incoherence; only the `UNIQUE`
 constraint sees it, and only at the moment of writing.
 
+**Nor do they catch a currency mismatch between a transfer and its entries**, and
+that omission is deliberate rather than an oversight. Unlike the two checks above,
+that one *can* be expressed declaratively — a composite foreign key from
+`entries (transfer_id, currency)` to a `UNIQUE (id, currency)` on `transfers`
+refuses the bad write outright. Detecting afterwards what the schema could refuse
+outright is the weaker answer, and it's the trade this whole project argues
+against. Not built yet. §0008.
+
 Any check internal to a system has this limit. Real reconciliation compares the
-ledger against something outside it, a bank statement or a card network file.
-This doesn't, and calling the command `reconcile` without saying so would
-oversell it.
+ledger against something outside it, a bank statement or a card network file. This
+doesn't, and calling the command `reconcile` without saying so would oversell it.
 
 ## Limitations
 
@@ -212,29 +249,48 @@ oversell it.
 two accounts and read any balance. There are no users, so there is nobody to
 authenticate; adding them is out of scope.
 
+**No insufficient-funds check.** Nothing anywhere prevents an account going
+negative. This is not an oversight of validation — it's an unsolved concurrency
+problem. The obvious implementation reads the balance and then decides, which is
+check-then-act with exactly the window the idempotency argument above rejects:
+two concurrent transfers can both read a sufficient balance and both commit. The
+honest fixes are a row lock on the account or serialisable isolation with retry,
+and neither is built.
+
 **A nonexistent account returns 500, not 400.** The handler deliberately does not
 check that an account exists before writing — that would be check-then-insert
-against the foreign key, with the same window the idempotency argument rejects.
-So a bad account id reaches the FK and surfaces as SQLSTATE 23503, which nothing
-special-cases. Catching it the way `23505` is caught would fix this and is the
-obvious next handler change.
+against the foreign key, with the same window. So a bad account id reaches the FK
+and surfaces as SQLSTATE 23503, which nothing special-cases. Catching it the way
+`23505` is caught would fix this and is the obvious next handler change.
 
-**No graceful shutdown.** `http.ListenAndServe` with no signal handling, so
-Ctrl-C kills in-flight requests. Nothing corrupts — Postgres rolls back the
-transaction when the connection drops — but the client gets no response and no
-explanation.
+**No graceful shutdown.** `http.ListenAndServe` with no signal handling, so Ctrl-C
+kills in-flight requests. Nothing corrupts — Postgres rolls back the transaction
+when the connection drops — but the client gets no response and no explanation.
 
 **The currency list is written down twice**, once as a `CHECK` per table and once
 as a map in the handler. The database is authoritative; the map exists to turn a
-500 into a 400. If they drift, the map rejects something the schema would have
-accepted — a visible, harmless false 400 — and the reverse cannot happen. A
-`currencies` table with foreign keys is the real answer and would make adding a
-currency an `INSERT` rather than a migration and a deploy. §0007.
+500 into a 400. The argument for why that's safe was that drift can only go one
+direction — and it went both directions in practice: the migration said `MYR`
+while the map said `EUR` for several days, so `EUR` passed the map and was
+rejected by the `CHECK`, producing exactly the 500 the map exists to prevent.
+Fixed by changing the map. The lesson is that "drift can only go one way" was a
+claim about two specific lists, not a property of the design. A `currencies` table
+with foreign keys is the real answer. §0007.
 
 **The balance endpoint runs two queries in separate snapshots.** One to check the
 account exists, one to sum its entries. Both are reads, so there's no
 check-then-act hazard, but they see the database at two slightly different
 instants. One transaction around both would close that.
+
+**`reconcile` has no automated test.** Both checks have been verified by hand
+(§11) and neither is guarded against regression. That is test 4, and it matters
+more than the other two outstanding tests because one of those manual runs was
+already a false pass.
+
+**`reconcile` scans both tables in full** with no index support and no time
+window. Fine at this size, and it's deliberately not in the request path. At
+volume it would need scoping, which raises the unanswered question of whether
+anything older than the window is ever re-checked.
 
 Idempotency keys accumulate forever. There's no retention policy, and adding one
 raises a question this project doesn't answer about what a retry after expiry
@@ -274,22 +330,25 @@ answer and isn't built here. Reasoning: `docs/Decisions/decisions.md` §0004.
 Auth, users, webhooks, FX, event sourcing, message queues, Docker, Kubernetes,
 gRPC, a payment state machine, bank file parsing.
 
-All reasonable things for a payments system. None of them help demonstrate that
-a small set of correctness properties hold and are tested, which is what this is
+All reasonable things for a payments system. None of them help demonstrate that a
+small set of correctness properties hold and are tested, which is what this is
 for.
 
 ## Layout
 
 ```
 cmd/ledger/          entry point — opens the pool, wires the server, listens
+cmd/reconcile/       entry point — runs the checks, prints, picks an exit code
 internal/ledger/     store.go      — the transfer write, replay path, and reads
+                     reconcile.go  — the two invariant checks
                      store_test.go — the 50-goroutine concurrency test
 internal/httpapi/    server.go     — handlers, routes, request validation
 migrations/          plain SQL, applied with psql
 docs/Decisions/      numbered design decisions
 docs/Learning/       notes on Go and on the ledger's own concepts
+docs/Architecture/   the shape of the whole thing
 ```
 
 `internal/ledger` imports `database/sql` and `pgconn`; `internal/httpapi` imports
-`net/http` and `encoding/json`. Neither imports the other's vocabulary, which is
-what the `found` and `replayed` booleans are for.
+`net/http` and `encoding/json`; `cmd/` imports neither's vocabulary and speaks
+only HTTP wiring or CLI. That is what the `found` and `replayed` booleans are for.

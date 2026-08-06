@@ -2454,6 +2454,12 @@ Decision 0007.
 
 ---
 
+> Paste everything below this line at the **end** of `docs/Learning/Go.md`,
+> after §29. Sections 1–29 are unchanged, which is why this is a fragment
+> rather than a full file — Go.md only grows at the bottom.
+
+---
+
 ## 30. Reading many rows — cursors, and returning a set
 
 §14 covered `QueryRow` (exactly one row) and `Exec` (none). The third shape is
@@ -2572,8 +2578,8 @@ struct into the slice, so reusing one `d` across iterations would not corrupt
 earlier elements; declaring it inside the loop is tidiness, not correctness.
 
 **Exported fields**, because `cmd/reconcile` is a different package and has to
-read them to print them (§2). The type is exported for the same reason —
-unlike `transferResponse`, which nothing outside `package ledger` names.
+read them to print them (§2). The type is exported for the same reason — unlike
+`transferResponse`, which nothing outside `package ledger` names.
 
 **One field is not a struct.** `TransfersWithoutEntries` returns `[]int64`. A
 single-field struct carries exactly what the field carries, and costs every call
@@ -2595,9 +2601,8 @@ Worth being precise about what's ordered, since the two get conflated: the
 **struct** is one result and has nothing to order. The **slice** is the
 collection, and it is the slice that a map would have replaced.
 
-(For contrast: Python dicts have preserved insertion order since 3.7. The
-"dicts are unordered" instinct is out of date there and correct — emphatically —
-in Go.)
+(For contrast: Python dicts have preserved insertion order since 3.7. The "dicts
+are unordered" instinct is out of date there and correct — emphatically — in Go.)
 
 The order you actually get is whatever Postgres returns, which is its own
 non-guarantee. `ORDER BY transfer_id` is the honest fix if stable output ever
@@ -2661,12 +2666,44 @@ The success line sits *after* the exit check rather than in an `else` — if
 **Print something on success.** A command that exits silently is
 indistinguishable from one that didn't run.
 
+### Checking it from the shell
+
+```bash
+go run ./cmd/reconcile ; echo $?
+```
+
+`$?` holds the exit status of the last command. Worth typing every time while
+developing, because the log line and the exit code are independent — the message
+can be right while the number is wrong, and CI reads only the number.
+
 ### The bug this shape had
 
-`clean := true`, never assigned `false`. Compiled, ran, exited 0 on every
-possible input including a fully corrupted database.
+`clean := true`, never assigned `false`. Compiled, ran, exited 0 on every possible
+input including a fully corrupted database.
 
 Fourth appearance of the same structural mistake — see decision 0008's table.
 Nothing catches it: not the compiler, not `go vet`, and not a run against a
 healthy database, which exits 0 and looks exactly right. Only a run against a
 deliberately broken one can tell a working check from a constant.
+
+### One log line that lies
+
+Unrelated but found the same afternoon:
+
+```go
+log.Println("listening on :8080")
+if err := http.ListenAndServe(":8080", srv.Routes()); err != nil {
+	log.Fatal(err)
+}
+```
+
+With a server already on the port, the output is:
+
+```
+listening on :8080
+listen tcp :8080: bind: address already in use
+```
+
+The first line printed before the bind was attempted. It is a statement of
+intent, not a confirmation — the same category as `clean := true`, a message that
+appears regardless of whether the thing it describes happened.

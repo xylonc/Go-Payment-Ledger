@@ -79,9 +79,9 @@ GROUP BY transfer_id
 HAVING SUM(amount) <> 0;
 ```
 
-Any transfer returned by that query is broken. That query is essentially the
-whole `ledger reconcile` command. With account columns on the transfer row
-there is nothing to sum, so the CLI would have nothing to check.
+Any transfer returned by that query is broken. That query is the first half of
+the `reconcile` command. With account columns on the transfer row there is
+nothing to sum, so the CLI would have nothing to check.
 
 ## What this does not buy
 
@@ -628,13 +628,11 @@ does not belong.
 The allowed currencies are written down twice:
 
 ```sql
-currency CHAR(3) NOT NULL
-    CONSTRAINT accounts_currency_allowed
-    CHECK (currency IN ('SGD', 'USD', 'EUR'))
+currency CHAR(3) NOT NULL CHECK (currency IN ('SGD', 'USD', 'MYR'))
 ```
 
 ```go
-var allowedCurrencies = map[string]bool{"SGD": true, "USD": true, "EUR": true}
+var allowedCurrencies = map[string]bool{"SGD": true, "USD": true, "MYR": true}
 ```
 
 One `CHECK` per table — `accounts`, `transfers`, `entries` — because all three
@@ -670,24 +668,29 @@ drift is impossible: anything the map wrongly admits still meets the `CHECK`.
 That is a strictly better position than the `response_body` duplication already
 accepted in 0002, where both copies are load-bearing.
 
-## The claim above is currently false
+## The claim above went false, and that is the interesting part
 
-Recorded because it is more useful than quietly fixing it.
+Recorded rather than quietly fixed, because it falsified the section it sits
+under.
 
-`migrations/0001_init.sql` allows `('SGD', 'USD', 'MYR')`. The Go map allows
-`SGD`, `USD`, `EUR`. So the two lists have drifted in **both** directions at
-once: `EUR` passes the map and is then rejected by the `CHECK`, producing exactly
-the 500 the map exists to prevent; `MYR` would be accepted by the database and
-rejected by the map.
+For several days `migrations/0001_init.sql` allowed `('SGD', 'USD', 'MYR')` while
+the Go map allowed `SGD`, `USD`, `EUR`. So the two lists had drifted in **both**
+directions at once: `EUR` passed the map and was then rejected by the `CHECK`,
+producing exactly the 500 the map exists to prevent, while `MYR` would have been
+accepted by the database and rejected by the map.
 
-The argument in the section above is not wrong — it assumed the schema's list is
-a superset of the map's, and once that assumption breaks, so does the guarantee.
-Which is the real lesson: "drift can only go one way" is a claim about a
-*specific pair of lists*, not a property the design confers for free. Nothing
-checks it. Nothing can, while the fact lives in two files.
+Resolved 6 August by changing the map to `MYR`, which matches the schema and
+needed no migration.
 
-Fix: correct the migration to `EUR` and recreate the database. `0001` has only
-ever run on one laptop, so there is no `0002` to write for this.
+The argument in the section above is not wrong — but it quietly assumed the
+schema's list is a *superset* of the map's, and once that assumption breaks so
+does the guarantee. **"Drift can only go one way" is a claim about a specific
+pair of lists, not a property the design confers.** Nothing checks it, and
+nothing can while the fact lives in two files.
+
+That is also the strongest available argument for the `currencies` table below:
+not that duplication is inelegant, but that this section's central claim has
+already been falsified once by an ordinary editing mistake.
 
 ## What was rejected
 
@@ -705,7 +708,8 @@ oversight.
 ## What it costs
 
 Adding a currency requires editing two files and running a migration. Whoever
-does it must know the second place exists — which is what this section is for.
+does it must know the second place exists — which is what this section is for,
+and which is not sufficient, as the drift above demonstrates.
 
 ---
 
@@ -713,7 +717,7 @@ does it must know the second place exists — which is what this section is for.
 
 **Applies to:** `internal/ledger/reconcile.go`, `cmd/reconcile/main.go`
 
-**Status:** Both checks observed firing against deliberately
+**Status:** verified 6 August. Both checks observed firing against deliberately
 corrupted data and staying silent against clean data, with the exit code checked
 at both values. `Notes.md` §11. Test 4 automates this.
 
@@ -759,6 +763,10 @@ row asserting that $5 moved, with no record of it moving, and a
 **Two checks, because one invariant does not imply the other.** "Every group sums
 to zero" and "every transfer has a group" are separate statements, and a system
 can satisfy the first while violating the second.
+
+Confirmed rather than reasoned: run 4 in `Notes.md` §11 deleted both entries of a
+transfer and produced exactly one line of output, from the second check. The
+first said nothing.
 
 ## Why this cannot be a constraint
 
@@ -821,8 +829,8 @@ build the binary, run it as a subprocess and inspect its exit code.
 ## The return types are different on purpose
 
 `Unbalanced` returns `[]Discrepancy` — a two-field struct, because the sum is
-worth reporting. `transfer 7 entries sum to -500, want 0` tells someone at 3am
-which direction the books are off and by how much; `transfer 7` does not.
+worth reporting. `transfer 34 entries sum to 100, want 0` tells someone at 3am
+which direction the books are off and by how much; `transfer 34` does not.
 
 `TransfersWithoutEntries` returns `[]int64`. There is one value per result and no
 second field to carry, so a struct would be a field wearing a costume.
@@ -866,7 +874,7 @@ Adding a third check later touches neither the flag nor the ending.
 ## The mistake this had while being written
 
 The first version declared `clean := true` and never assigned `false` anywhere.
-It compiled, ran, and exited 0 on every possible input including a completely
+It compiled, ran, and exited 0 on every possible input including a fully
 corrupted ledger.
 
 **A value that cannot vary carries no information.** Fourth instance:
@@ -879,19 +887,18 @@ corrupted ledger.
 | 0008 | `clean` never set false, so the exit code is a constant |
 
 Worth noting what would and would not have caught it. Not the compiler, not
-`go vet`, and not a run against a healthy database — which exits 0 and looks
-exactly right. Only test 4, against a deliberately corrupted database, can
-distinguish a working check from a constant. Which is the argument for test 4
-in one sentence.
+`go vet`, and not a run against a healthy database, which exits 0 and looks
+exactly right. Only a run against a deliberately corrupted one can distinguish a
+working check from a constant — and §11 records a run where the corruption
+silently failed to apply and the output was indistinguishable from success.
 
 ## What it costs
 
-Two queries per run over the full `entries` and `transfers` tables, with no
-index support for either. Fine at this size, and `reconcile` is deliberately not
-in the request path — it is a cron job or a CI step. At volume both would need
-scoping to a time window, which introduces the question of what the window's
-lower bound means and whether anything older is ever re-checked. Not answered
-here.
+Two queries per run over the full `entries` and `transfers` tables, with no index
+support for either. Fine at this size, and `reconcile` is deliberately not in the
+request path — it is a cron job or a CI step. At volume both would need scoping to
+a time window, which introduces the question of what the window's lower bound
+means and whether anything older is ever re-checked. Not answered here.
 
 The command also cannot repair. Correcting a ledger means posting reversing
 entries, which is a business decision about what *should* have happened — not

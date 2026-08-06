@@ -37,8 +37,8 @@ GROUP BY transfer_id
 HAVING SUM(amount) <> 0;
 ```
 
-Any transfer returned by that query is broken. That query is essentially the
-whole `ledger reconcile` command.
+Any transfer returned by that query is broken. That query is the first half of
+the `reconcile` command — see §9 for why it needs a second half.
 
 Direction is carried by the **sign** of the amount — negative leaves, positive
 arrives. There is no separate in/out column, and no `from`/`to` columns.
@@ -278,8 +278,8 @@ Storing one fact in two places means they can disagree — and nothing in the
 database can then say which is right. A migration, a manual `UPDATE`, a bug in a
 reversal path touches one and not the other.
 
-Same argument as `0001-why-entries-not-columns`: derived or duplicated values
-give extra ways to be wrong and no extra guarantee.
+Same argument as decision 0001: derived or duplicated values give extra ways to
+be wrong and no extra guarantee.
 
 **Rejected on these grounds:** putting the idempotency key on `entries`. It would
 have to appear on both rows of a transfer, so it can't be `UNIQUE` there.
@@ -291,17 +291,25 @@ home.** A deliberate copy is fine: `response_body` repeats the id and amount as
 text on purpose, because byte-identical replay matters more than avoiding the
 repetition. The bad kind is duplication nobody decided on.
 
-**A worked example of it going wrong.** The currency whitelist lives in the
-schema and in a Go map, and decision 0007 argued that drift could only ever go
-one direction — the map rejecting something the database would accept, a
-harmless false 400. That argument assumed the schema's list is a superset of the
-map's. It currently isn't: the migration says `MYR` where the map says `EUR`, so
-`EUR` passes the map and is then rejected by the `CHECK`, producing exactly the
-500 the map exists to prevent.
+### It happened here, to the accepted duplication
+
+The currency whitelist lives in the schema and in a Go map, and decision 0007
+argued the drift could only go one direction — the map rejecting something the
+database would accept, a harmless false 400.
+
+For several days it had drifted in **both** directions: the migration said `MYR`
+where the map said `EUR`. So `EUR` passed the map and was rejected by the
+`CHECK`, producing exactly the 500 the map exists to prevent. Fixed 6 August by
+changing the map to `MYR`.
 
 The lesson is not "the duplication was wrong." It is that **"drift can only go
 one way" is a claim about a specific pair of values, not a property the design
-confers.** Nothing checks it, and nothing can while the fact lives in two files.
+confers.** It held only while the schema's list was a superset of the map's, and
+nothing anywhere checks that — nor can, while the fact lives in two files.
+
+Worth noticing how it was found: not by a test, not by the compiler, but by
+reading the two files side by side while writing something else down. That is
+not a mechanism.
 
 ---
 
@@ -435,6 +443,7 @@ row asserting that $5 moved, with no record of it moving, and a
 
 **"Every group sums to zero" and "every transfer has a group" are separate
 statements.** A database can satisfy the first while violating the second.
+Measured in §11, run 4.
 
 Neither is expressible as a `CHECK`, which is what `reconcile` is for — it is the
 home for invariants the schema cannot state. The zero-sum rule is about a set of
@@ -480,11 +489,11 @@ correct Go is not a guarantee, and a migration or a psql session has never read
 the loop.
 
 It was still left out of `reconcile`, because unlike the two checks above, this
-one **can** be a constraint — a composite foreign key from `entries
-(transfer_id, currency)` to a `UNIQUE (id, currency)` on `transfers` rejects the
-mismatched entry at write time, against every writer. Adding it here instead
-would be choosing detection over refusal, which is the trade this whole project
-argues against.
+one **can** be a constraint — a composite foreign key from
+`entries (transfer_id, currency)` to a `UNIQUE (id, currency)` on `transfers`
+rejects the mismatched entry at write time, against every writer. Adding it here
+instead would be choosing detection over refusal, which is the trade this whole
+project argues against.
 
 **The test for whether something belongs in `reconcile` is not "is it important"
 but "can the schema refuse it".** Decision 0008.
@@ -617,7 +626,7 @@ migration `0002` does not exist yet. Once the append-only trigger lands, this
 experiment becomes unrepeatable without disabling it.
 
 That same `DELETE` is now doing double duty: it is also the corruption §9's
-second check exists to catch, and the one test 4 will use.
+second check exists to catch, and the one §11's fourth run used.
 
 ### The conclusion
 
@@ -675,8 +684,8 @@ Postgres reported `UPDATE 0` and changed nothing. Reconcile then correctly
 reported a clean ledger.
 
 Nothing about the reconcile output distinguished this from a working check. It
-printed the success line and exited 0, which is exactly what it prints when it
-is doing its job — **and exactly what a version with `clean` hardcoded to `true`
+printed the success line and exited 0, which is exactly what it prints when it is
+doing its job — **and exactly what a version with `clean` hardcoded to `true`
 would have printed.** Two runs had now gone green and neither had executed
 `clean = false` even once.
 
@@ -704,8 +713,8 @@ first time the exit code has been anything but 0.
 
 ### Run 3 — recovery
 
-Entry restored, clean again, exit 0. Worth running rather than assuming: it
-rules out a check that latches, reporting failure once it has seen one.
+Entry restored, clean again, exit 0. Worth running rather than assuming: it rules
+out a check that latches, reporting failure once it has seen one.
 
 ### Run 4 — the entry-less check firing, and the first check staying silent
 
@@ -736,8 +745,8 @@ Legal only because the entries were already gone. Same foreign key ordering as
 into it.
 
 Also the second time a deliberate `DELETE` on `entries` has been load-bearing.
-Both become illegal once migration `0002` lands, so the trigger should go in
-after test 4 exists to automate what these four runs did by hand.
+Both become illegal once migration `0002` lands, so the trigger should go in after
+test 4 exists to automate what these four runs did by hand.
 
 ### What this establishes and what it does not
 
