@@ -38,7 +38,7 @@ HAVING SUM(amount) <> 0;
 ```
 
 Any transfer returned by that query is broken. That query is the first half of
-the `reconcile` command — see §9 for why it needs a second half.
+the `reconcile` command — see section 9 for why it needs a second half.
 
 Direction is carried by the **sign** of the amount — negative leaves, positive
 arrives. There is no separate in/out column, and no `from`/`to` columns.
@@ -59,7 +59,7 @@ valid and still sums to zero. Double-entry is just the two-leg case.
   because there is no variable that could differ. Hard rule 7 enforced by
   construction rather than by a check.
 
-  That is a statement about *this* code, not about the database. §9 records why
+  That is a statement about *this* code, not about the database. section 9 records why
   the guarantee belongs in a constraint instead, and what it would take.
 
 ---
@@ -159,7 +159,7 @@ with no window.
 **Attempt the write, handle the rejection — don't ask permission.** That
 inversion is the most interesting thing in this project.
 
-Measured, not asserted: §10 records what happens when this rule is broken on
+Measured, not asserted: section 10 records what happens when this rule is broken on
 purpose. 48 of 50 requests failed.
 
 ### The rejection arrives as a SQLSTATE
@@ -214,7 +214,7 @@ back. So the replay path has a fixed order:
 2. `db.QueryRow(...)` — on `db`, **not** `tx`
 
 Second reason for the same order, and the one that bites under load: an open
-transaction holds a connection from the pool (§7). Fifty goroutines each sitting
+transaction holds a connection from the pool (section 7). Fifty goroutines each sitting
 on a dead transaction while trying to acquire a *second* connection for the
 SELECT will drain the pool and wait on each other indefinitely. Release first,
 then ask for the next one.
@@ -330,12 +330,12 @@ Leak them steadily and eventually every connection is checked out. The next
 no error in the logs and a healthy-looking process.
 
 This is why rollback-on-every-exit-path is reflex, not judgement — and why the
-replay path in §5 rolls back *before* it asks the pool for anything else.
+replay path in section 5 rolls back *before* it asks the pool for anything else.
 
 **An open cursor does the same thing.** `db.Query` returns a handle to a result
 set still on the server, and it holds a connection until closed — which is why
 `defer rows.Close()` sits immediately after the error check, for the same reason
-`defer tx.Rollback()` does. `Go.md` §30.
+`defer tx.Rollback()` does. `Go.md` section 30.
 
 ---
 
@@ -362,7 +362,7 @@ between two statements in a transaction that has not committed, and nothing
 outside can observe it: a concurrent reader sees either no row at all or the row
 with its body filled in. **There is no moment in the committed history of the
 database where a transfer has an empty response body** — which is also why the
-blocking behaviour in §4 is safe.
+blocking behaviour in section 4 is safe.
 
 The cost, named in the README: `CHECK (response_body <> '')` isn't available,
 because the intermediate state would violate it and Postgres evaluates `CHECK`
@@ -397,7 +397,7 @@ holds the line rather than timing — that needs the 50-goroutine test.
 
 **Since 4 August that test exists** (`TestConcurrentIdempotency`) and passes
 under `-race`. Fifty goroutines, one key, one transfer row, two entries, fifty
-byte-identical bodies. §10 records what happened when it was pointed at a
+byte-identical bodies. section 10 records what happened when it was pointed at a
 deliberately broken implementation, and at a deliberately broken schema.
 
 ---
@@ -418,7 +418,7 @@ WHERE NOT EXISTS (SELECT 1 FROM entries e WHERE e.transfer_id = t.id);
 
 `HAVING` filters *groups*; `WHERE` filters *rows*. `WHERE` runs before `GROUP BY`
 exists, so `SUM(amount)` is not available to it — Postgres rejects the attempt.
-That ordering is not incidental here: it is the same point as §2 and decision
+That ordering is not incidental here: it is the same point as section 2 and decision
 0001, that a single entry cannot be checked in isolation.
 
 ### Why the second query exists
@@ -443,7 +443,7 @@ row asserting that $5 moved, with no record of it moving, and a
 
 **"Every group sums to zero" and "every transfer has a group" are separate
 statements.** A database can satisfy the first while violating the second.
-Measured in §11, run 4.
+Measured in section 11, run 4.
 
 Neither is expressible as a `CHECK`, which is what `reconcile` is for — it is the
 home for invariants the schema cannot state. The zero-sum rule is about a set of
@@ -466,7 +466,7 @@ wrong account, fraud — all invisible.
 
 ### Cannot: duplicates
 
-§10's second experiment produced fifty transfer rows for one idempotency key.
+section 10's second experiment produced fifty transfer rows for one idempotency key.
 Every one of them was internally perfect — two entries, summing to zero — so both
 checks return nothing and the command exits clean while the payer has been
 charged fifty times.
@@ -484,7 +484,7 @@ Sums to zero, every foreign key and `CHECK` satisfied, both queries above silent
 
 Today `store.go` makes that unrepresentable by construction — the entries loop
 passes the transfer's own `currency` variable, so there is no variable that could
-differ (§3). But §10's experiment 2 is exactly the demolition of that reasoning:
+differ (section 3). But section 10's experiment 2 is exactly the demolition of that reasoning:
 correct Go is not a guarantee, and a migration or a psql session has never read
 the loop.
 
@@ -588,7 +588,7 @@ Three mechanical notes from the run, each worth keeping:
 
 **The entry count had to come from psql.** `transferCount != 1` uses `Fatalf`,
 which stops the test immediately, so the two later assertions never ran. That
-ordering is deliberate (`Go.md` §14): the count assertion guards the
+ordering is deliberate (`Go.md` section 14): the count assertion guards the
 `SELECT id … WHERE idempotency_key = $1` below it, which would otherwise have
 silently returned one row out of fifty and compared its entry count against 2.
 
@@ -597,7 +597,7 @@ only about source files — it cannot see the database. The constraint was dropp
 nothing in Go changed, and `go test` reprinted the previous green result marked
 `(cached)`. Every input this test actually depends on is invisible to that cache.
 `-count=1` is mandatory for any experiment that changes the schema or the data.
-Written up in `Go.md` §19.
+Written up in `Go.md` section 19.
 
 **`\d` is a psql meta-command, not SQL.** A first attempt put `\d transfers`, a
 `--` comment and the `ALTER TABLE` on one line; psql parsed the line itself,
@@ -625,8 +625,8 @@ Worth noting the cleanup ran `DELETE` on `entries`, which is legal only because
 migration `0002` does not exist yet. Once the append-only trigger lands, this
 experiment becomes unrepeatable without disabling it.
 
-That same `DELETE` is now doing double duty: it is also the corruption §9's
-second check exists to catch, and the one §11's fourth run used.
+That same `DELETE` is now doing double duty: it is also the corruption section 9's
+second check exists to catch, and the one section 11's fourth run used.
 
 ### The conclusion
 
@@ -640,7 +640,7 @@ Two jobs that are easy to conflate until you remove one at a time:
 Break the Go and the money is safe; callers get loud, obvious 500s and someone is
 paged within minutes. Break the constraint and every caller gets a clean 200 while
 the payer is charged N times — no errors, no logs, nothing to notice until a
-balance is wrong, and `reconcile` will not find it (§9).
+balance is wrong, and `reconcile` will not find it (section 9).
 
 **Loud failure versus silent one.** That is what putting the guarantee in the
 database buys, and it is a better answer to "why not just check first?" than any
@@ -690,7 +690,7 @@ would have printed.** Two runs had now gone green and neither had executed
 `clean = false` even once.
 
 The tell was `UPDATE 0` in the psql output, not anything reconcile said. Same
-shape as the `(cached)` false pass in §10: the signal that the experiment did not
+shape as the `(cached)` false pass in section 10: the signal that the experiment did not
 happen lived outside the thing being tested.
 
 **A green run is not evidence.** It is the absence of evidence, and the two are
@@ -732,7 +732,7 @@ still asserts that $5 moved. Had `reconcile` shipped with only the zero-sum
 query, this corruption would have been invisible and the command would have
 exited 0.
 
-§9 argues that from the structure of `GROUP BY`. This is the argument executed.
+section 9 argues that from the structure of `GROUP BY`. This is the argument executed.
 
 ### Cleanup, and an ordering that keeps recurring
 
@@ -741,7 +741,7 @@ DELETE FROM transfers WHERE id = 34;
 ```
 
 Legal only because the entries were already gone. Same foreign key ordering as
-§10's cleanup — children before parents — and the third time this project has run
+section 10's cleanup — children before parents — and the third time this project has run
 into it.
 
 Also the second time a deliberate `DELETE` on `entries` has been load-bearing.

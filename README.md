@@ -36,13 +36,13 @@ that.
 
 The test has been made to fail on purpose, twice and in two different ways, which
 is the only way to know it is wired to anything. Results in
-`docs/Learning/Notes.md` 
+`docs/Learning/Notes.md` section 10.
 
 `reconcile` was verified the same way before anything was claimed about it: both
 checks observed firing against deliberately corrupted data and staying silent
 against clean data, with the exit code checked at both values. One of those runs
 was a false pass — the corrupting `UPDATE` matched no rows, and the output was
-indistinguishable from a working check. §11.
+indistinguishable from a working check. section 11.
 
 Not done: the append-only trigger on `entries`, any insufficient-funds check, and
 tests 2 through 4. Until migration `0002` exists, nothing in the database prevents
@@ -122,7 +122,7 @@ the consistency check is `-amount + amount`, which is zero for any value of
 `amount`. It can't fail, so it isn't checking anything. Two separate rows can
 drift apart, which is what gives the check something to do. Fixed columns also
 cap a transfer at two legs, and a transfer with a fee has three. Reasoning in
-full: `docs/Decisions/decisions.md` §0001.
+full: `docs/Decisions/decisions.md` section 0001.
 
 The HTTP request still names a `from` and a `to`, and that is not a
 contradiction. `from`/`to` fails as a *schema* because the schema is what
@@ -163,7 +163,7 @@ Break the constraint and the payer is charged fifty times with nothing in the
 logs and nothing for `reconcile` to find. That is what putting the guarantee in
 the database buys, and it is a better answer to "why not just check first?" than
 any argument from principle, because it is a measurement. Full write-up in
-`docs/Learning/Notes.md` §10.
+`docs/Learning/Notes.md` section 10.
 
 `ON CONFLICT DO NOTHING` would remove the error and with it the protection: no
 error, no row, no id, and no way for the code to tell "I just wrote this" from
@@ -180,11 +180,11 @@ normalises whitespace and key order, and the promise here is about bytes.
 
 `created_at` comes from Postgres, so the body can't be built until the row
 exists. The insert writes an empty placeholder and updates it inside the same
-transaction. Reasoning in full: `docs/Decisions/decisions.md` §0002.
+transaction. Reasoning in full: `docs/Decisions/decisions.md` section 0002.
 
 `InsertTransfer` returns that body rather than the transfer id, so the JSON is
 constructed in exactly one place and the first-write and replay paths cannot
-drift apart. §0003.
+drift apart. section 0003.
 
 **`GET /transfers/{id}` does not serve `response_body`.** It queries the columns
 and builds a fresh response. That column has exactly one job — reproducing the
@@ -197,14 +197,14 @@ first write and 200 on a replay, with a byte-identical body either way. The
 client shouldn't branch on the difference — a client behaving differently on
 retry is the thing idempotency exists to prevent — but a replay means some caller
 never received its first response, and that is worth knowing. Splitting the codes
-puts the retry rate in the access log for free. §0005.
+puts the retry rate in the access log for free. section 0005.
 
 **"Not found" is not an error.** Read functions return `(value, found, error)`.
 The store catches `sql.ErrNoRows` and converts it to `found = false` with a nil
 error, so the handler can tell 404 from 500 without importing `database/sql`
 vocabulary. Same shape as the `23505` translation: expected-but-unusual outcomes
 become plain booleans at the storage boundary, and `err != nil` means one thing
-everywhere — something actually broke. §0006.
+everywhere — something actually broke. section 0006.
 
 ## What reconcile can and can't see
 
@@ -216,7 +216,7 @@ for transfers with no entries at all — which the first structurally cannot see
 because `GROUP BY transfer_id` emits no group for a transfer that has no rows to
 group. Delete both entries of a transfer and the sum check reports nothing while a
 row still asserts that money moved. Verified: that run produced one line of
-output, from the second check only. §11.
+output, from the second check only. section 11.
 
 Together they catch incoherent posting by this service's own code: a reversal that
 wrote one leg and died, a manual `UPDATE` in psql, a migration that touched money
@@ -237,7 +237,7 @@ that one *can* be expressed declaratively — a composite foreign key from
 `entries (transfer_id, currency)` to a `UNIQUE (id, currency)` on `transfers`
 refuses the bad write outright. Detecting afterwards what the schema could refuse
 outright is the weaker answer, and it's the trade this whole project argues
-against. Not built yet. §0008.
+against. Not built yet. section 0008.
 
 Any check internal to a system has this limit. Real reconciliation compares the
 ledger against something outside it, a bank statement or a card network file. This
@@ -275,7 +275,7 @@ while the map said `EUR` for several days, so `EUR` passed the map and was
 rejected by the `CHECK`, producing exactly the 500 the map exists to prevent.
 Fixed by changing the map. The lesson is that "drift can only go one way" was a
 claim about two specific lists, not a property of the design. A `currencies` table
-with foreign keys is the real answer. §0007.
+with foreign keys is the real answer. section 0007.
 
 **The balance endpoint runs two queries in separate snapshots.** One to check the
 account exists, one to sum its entries. Both are reads, so there's no
@@ -283,7 +283,7 @@ check-then-act hazard, but they see the database at two slightly different
 instants. One transaction around both would close that.
 
 **`reconcile` has no automated test.** Both checks have been verified by hand
-(§11) and neither is guarded against regression. That is test 4, and it matters
+(section 11) and neither is guarded against regression. That is test 4, and it matters
 more than the other two outstanding tests because one of those manual runs was
 already a false pass.
 
@@ -323,7 +323,7 @@ gaps.
 The test writes to the development database and never cleans up. One transfer and
 two entries accumulate per run, and assertions are scoped by idempotency key
 rather than counting the whole table. A throwaway database per run is the real
-answer and isn't built here. Reasoning: `docs/Decisions/decisions.md` §0004.
+answer and isn't built here. Reasoning: `docs/Decisions/decisions.md` section 0004.
 
 ## Not included
 

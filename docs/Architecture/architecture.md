@@ -9,7 +9,7 @@ incoherence after the fact.
 
 Working: schema, store layer, all three HTTP endpoints, the concurrency test,
 and the `reconcile` command (both checks verified against corrupted data,
-`Notes.md` §11).
+`Notes.md` section 11).
 
 Not built: the append-only trigger on `entries`, any insufficient-funds check,
 tests 2 through 4.
@@ -107,7 +107,7 @@ Two checks, both detection only. Neither repairs anything.
 
 The second exists because the first structurally cannot see it: a transfer with
 no entries produces no group, so `GROUP BY` never emits a row for it. Verified —
-run 4 in `Notes.md` §11 printed the entry-less line and nothing from the sum
+run 4 in `Notes.md` section 11 printed the entry-less line and nothing from the sum
 check.
 
 Exit codes: 0 clean, 1 discrepancies found, 1 (with a different message) if a
@@ -126,7 +126,7 @@ In order:
 
 1. Migration `0002` — append-only trigger on `entries` only. Append-only is
    currently a rule being followed, not one the database enforces. This makes the
-   manual `DELETE FROM entries` used in `Notes.md` §10 and §11 illegal, so test 4
+   manual `DELETE FROM entries` used in `Notes.md` section 10 and section 11 illegal, so test 4
    should exist first.
 2. Insufficient-funds rejection. Not built. The naive implementation is
    `SELECT SUM(...)` then decide, which is check-then-act with the same window the

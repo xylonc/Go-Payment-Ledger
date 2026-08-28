@@ -68,7 +68,7 @@ internal/httpapi   imports net/http and encoding/json.  Speaks HTTP.
 ```
 
 Neither imports the other's vocabulary, and the compiler is what keeps it that
-way — if `ledger` ever needed `net/http`, something has gone wrong. See §27 and
+way — if `ledger` ever needed `net/http`, something has gone wrong. See section 27 and
 decision 0006 for what crosses the boundary instead.
 
 ---
@@ -105,7 +105,7 @@ The import path is the folder path from the module root. **The prefix is the
 package name, not the folder name** — they match by convention, but it's the
 `package ledger` line at the top of the file that decides it.
 
-(There is exactly one more exception, for test files. See §18.)
+(There is exactly one more exception, for test files. See section 18.)
 
 **A collision worth avoiding.** A folder named `internal/http` would want
 `package http`, which then clashes with the standard library's `http` in every
@@ -137,7 +137,7 @@ Default to lowercase. Exporting is a commitment other code can depend on.
 `handleCreateTransfer` is unexported and still calls `ledger.InsertTransfer`
 freely. The lowercase name only stops other packages from calling *it*.
 
-**This rule has no exceptions, including for the standard library.** See §15 —
+**This rule has no exceptions, including for the standard library.** See section 15 —
 `encoding/json` can only serialise exported fields, not because JSON is special,
 but because `encoding/json` is just another package obeying the same rule.
 
@@ -187,10 +187,10 @@ import (
 )
 ```
 
-That underscore is the **blank identifier** again (§6). It says: *I know I never
+That underscore is the **blank identifier** again (section 6). It says: *I know I never
 type `stdlib.` anywhere, import it anyway.*
 
-Why you'd want that: `database/sql` contains no Postgres code (§14). A driver
+Why you'd want that: `database/sql` contains no Postgres code (section 14). A driver
 package registers itself with `database/sql` when its initialisation code runs,
 and importing it is what makes that happen. You want the registration, not the
 name.
@@ -250,7 +250,7 @@ e := Entry{AccountID: 1, Amount: -500}
 e.Amount                                  // field access
 ```
 
-Not a class. It holds data. Methods can be attached later (§22), but Go has no
+Not a class. It holds data. Methods can be attached later (section 22), but Go has no
 object system.
 
 ### Composite literals
@@ -289,7 +289,7 @@ Declaring without assigning gives the **zero value**, and Go guarantees it:
 
 Not "undefined" as in C. It is always a specific, defined value.
 
-This is why `var wg sync.WaitGroup` needs no initialisation (§17) — a
+This is why `var wg sync.WaitGroup` needs no initialisation (section 17) — a
 `WaitGroup` whose fields are all zero *is* an empty waitgroup. Types are often
 designed so their zero value is the useful starting state.
 
@@ -301,7 +301,7 @@ real one would go:
 return Transfer{}, false, fmt.Errorf("query transfer %d: %w", id, err)
 ```
 
-Struct equivalent of `""` for a string or `0` for an int (§8).
+Struct equivalent of `""` for a string or `0` for an int (section 8).
 
 ### Struct tags
 
@@ -318,7 +318,7 @@ type transferResponse struct {
 }
 ```
 
-**Backticks, not quotes** — a raw string (§16), so backslashes aren't escapes.
+**Backticks, not quotes** — a raw string (section 16), so backslashes aren't escapes.
 
 They exist here because two conventions collide: Go wants `CreatedAt`
 (MixedCaps, exported), JSON wants `created_at`. The tag bridges them. Without
@@ -331,7 +331,7 @@ runtime. Read them carefully; nothing else will.
 **Only structs that get marshalled need them.** `ledger.Transfer` has no tags,
 because it is scanned from database columns and `Scan` matches by *position*, not
 by name — it never reads a tag. Tags on it would sit inert until something
-serialised it. See §27 for why that's a boundary and not an oversight.
+serialised it. See section 27 for why that's a boundary and not an oversight.
 
 ---
 
@@ -355,7 +355,7 @@ baked into the type, so `[]Entry` holds two today and three tomorrow with no
 signature change.
 
 ("Slice" because under the hood it's a resizable view onto a fixed array. Rarely
-matters in practice — except in §17, where it matters a lot.)
+matters in practice — except in section 17, where it matters a lot.)
 
 ```go
 len(entries)     // 2
@@ -376,7 +376,7 @@ panics with an index-out-of-range. `make` is the built-in for slices, maps and
 channels when you want a size up front.
 
 The reason it matters here: fifty goroutines can each write to their own index of
-a `make`d slice with no locking at all. Reasoning in §17.
+a `make`d slice with no locking at all. Reasoning in section 17.
 
 ### Maps, and why not used for entries
 
@@ -391,7 +391,7 @@ Python's dict. Rejected for entries because:
 2. **Iteration order is deliberately randomised.** Range twice, get two orders.
 3. Only two values per item; an entry row has more columns than that.
 
-They are used elsewhere in the project, as a set. See §29.
+They are used elsewhere in the project, as a set. See section 29.
 
 ---
 
@@ -531,7 +531,7 @@ func InsertTransfer(db *sql.DB, key string, currency string, amount int64, entri
 - **Multiple return values** are native, no tuple needed.
 
 `*sql.DB` is a pointer, same `*` as C. `&x` takes an address, same as C. When
-something is a pointer and why: §23.
+something is a pointer and why: section 23.
 
 ### The error convention is strict
 
@@ -575,7 +575,7 @@ function needs to modify the caller's variable, the caller passes its address an
 the function writes through the pointer — exactly C.
 
 This is why `Scan(&id)`, `errors.As(err, &pgErr)` and `Decode(&req)` take
-addresses (§11, §14, §27).
+addresses (section 11, section 14, section 27).
 
 ---
 
@@ -702,7 +702,7 @@ together and discards the rest. Which is exactly why the `Code` field is
 reachable even though it never appears in the message.
 
 (That `(e *PgError)` prefix is a **receiver** — the mechanism that attaches a
-function to a type. §22.)
+function to a type. section 22.)
 
 ### Concrete type vs interface type
 
@@ -766,7 +766,7 @@ possible `Error()`, and the compiler hardcodes the jump.
 anyway.
 
 **A consequence worth carrying:** because an interface value already contains a
-pointer, you never write `*http.ResponseWriter` or `*error`. §23.
+pointer, you never write `*http.ResponseWriter` or `*error`. section 23.
 
 ---
 
@@ -817,7 +817,7 @@ Like `As`, it unwraps `%w` layers rather than looking only at the top.
 
 ### Why `&pgErr` and not `pgErr`
 
-**Every argument in Go is copied** (§8). Passing `pgErr` hands over a copy of the
+**Every argument in Go is copied** (section 8). Passing `pgErr` hands over a copy of the
 nil; assigning to that copy changes nothing back home. `errors.As` needs to
 *write* to your variable, so it needs the variable's address.
 
@@ -854,7 +854,7 @@ locale or a Postgres release rewords it — and then idempotency silently stops
 working. `Code` is stable and documented. Match on the code, never the prose.
 
 The same discipline rules out inferring *anything* from a value that has other
-reasons to hold it — see §28 on why "not found" is never `if t.ID == 0`.
+reasons to hold it — see section 28 on why "not found" is never `if t.ID == 0`.
 
 ### Short-circuit matters
 
@@ -935,7 +935,7 @@ defer tx.Rollback()         // tx is valid from here on
   rather than by vigilance.
 
 Same reasoning applies to `defer wg.Done()` as the first line of a goroutine
-(§17): the guarantee you want is "on every exit path, including a panic," and
+(section 17): the guarantee you want is "on every exit path, including a panic," and
 `defer` is how you get it without auditing every `return`.
 
 ---
@@ -944,7 +944,7 @@ Same reasoning applies to `defer wg.Done()` as the first line of a goroutine
 
 Standard library, and it contains **no Postgres**. It's an interface — `sql.DB`,
 `sql.Tx`, `QueryRow`, `Exec` — defined in terms of a driver supplied separately.
-Go ships the shape; you plug in the database (registered via a blank import, §3).
+Go ships the shape; you plug in the database (registered via a blank import, section 3).
 
 So `store.go` needs only `database/sql`. The driver is imported once in
 `main.go` — and once more in `store_test.go`, which never touches `main.go`.
@@ -1005,7 +1005,7 @@ reuse.
 **`sql.Open` is a constructor: once, at startup. `db.Begin` is the working call:
 per request.** Which is why functions take `db *sql.DB` as a parameter instead of
 opening their own — the pool is the thing being shared. It is also why the
-`Server` struct (§22) holds one and hands it to every handler.
+`Server` struct (section 22) holds one and hands it to every handler.
 
 ### `db` vs `tx`
 
@@ -1023,7 +1023,7 @@ compiler won't catch.
 
 **Rule: once `Begin` has been called, `db` must not appear again until after
 `Commit`.** The one deliberate exception is the replay path, which rolls back
-*first* and then queries on `db` — see `Notes.md` §5.
+*first* and then queries on `db` — see `Notes.md` section 5.
 
 **And not every function needs a transaction at all.** `GetTransfer` and
 `GetBalance` run single `SELECT`s. A transaction exists to make several
@@ -1089,7 +1089,7 @@ In `store_test.go` the count assertion runs first *and* `Fatalf`s on failure,
 which is what makes the second query safe. That ordering is deliberate, not
 stylistic — and it was load-bearing on 5 August, when the constraint-dropped
 experiment produced fifty rows for one key. The `Fatalf` stopped the test before
-the `SELECT id` could return an arbitrary one of them. `Notes.md` §10.
+the `SELECT id` could return an arbitrary one of them. `Notes.md` section 10.
 
 ### Aggregates always return a row
 
@@ -1145,18 +1145,18 @@ bodyJSON := string(b)
 **Returns `[]byte`, not `string`** — serialisation produces bytes by definition,
 and most destinations want bytes anyway (`w.Write(b)` for an HTTP response).
 `string(b)` and `[]byte(s)` convert freely both ways; the difference is that
-strings are immutable. More on what a byte actually is: §24.
+strings are immutable. More on what a byte actually is: section 24.
 
 **Why it returns an error at all:** `Marshal` accepts any value, and some can't
 be represented — channels, functions, cyclic pointers, NaN floats. A plain
 struct of ints and strings will never fail. Check it anyway.
 
-**The reverse is unmarshalling** — bytes back into a struct. §27.
+**The reverse is unmarshalling** — bytes back into a struct. section 27.
 
 ### Only exported fields are serialised
 
 `encoding/json` uses reflection to walk the struct's fields, and it is another
-package, so §2's rule applies unchanged: it cannot see lowercase fields.
+package, so section 2's rule applies unchanged: it cannot see lowercase fields.
 
 **A struct with all-lowercase fields marshals to `{}` with a nil error.** No
 warning, no failure. This is the single most likely JSON bug to lose an hour to.
@@ -1207,7 +1207,7 @@ its own `Date:` header in GMT per the HTTP spec, so a response can show
 ```
 
 **Use backticks for SQL** — it spans lines and contains `'` freely. Also for
-struct tags (§4).
+struct tags (section 4).
 
 And inside the SQL, Postgres's own rules differ:
 
@@ -1262,7 +1262,7 @@ in the stack are pointers, which the kernel does not.
 Fifty goroutines is roughly 100KB. Fifty pthreads is a decision.
 
 **The HTTP server does this for you.** `net/http` runs every incoming request in
-its own goroutine (§25). Fifty simultaneous requests are fifty goroutines each
+its own goroutine (section 25). Fifty simultaneous requests are fifty goroutines each
 blocking independently on its own database call — the same situation the
 concurrency test builds by hand. Handler code is written as though it were the
 only thing running.
@@ -1279,7 +1279,7 @@ wg.Done()    // counter -1
 wg.Wait()    // block until the counter reaches 0
 ```
 
-`var wg sync.WaitGroup` needs no initialisation — the zero value (§4) is a usable
+`var wg sync.WaitGroup` needs no initialisation — the zero value (section 4) is a usable
 empty waitgroup.
 
 You need it because if the enclosing function returns, the program moves on and
@@ -1454,7 +1454,7 @@ one was false.
 go test ./internal/ledger        # one package
 go test ./internal/ledger -v     # verbose: each test name and t.Log output
 go test ./... -race              # everything, with the race detector
-go test ./... -race -count=1     # ... and bypass the result cache (§19)
+go test ./... -race -count=1     # ... and bypass the result cache (section 19)
 ```
 
 Silence means pass.
@@ -1465,7 +1465,7 @@ A test that has never failed is a test being trusted on faith. Break something
 deliberately, watch the test go red, then revert.
 
 Done twice, and the two runs demonstrate opposite things — written up in
-`Notes.md` §10:
+`Notes.md` section 10:
 
 | | broken | result |
 |---|---|---|
@@ -1481,7 +1481,7 @@ Four things worth carrying from them:
   the Go code is. Seeing it fire required dropping the constraint.
 - **Change one variable per experiment.** Breaking the code *and* the schema
   together gives a red test you can't attribute to either.
-- **Check the test actually ran.** See §19 — the first attempt at the 5 August
+- **Check the test actually ran.** See section 19 — the first attempt at the 5 August
   experiment returned a cached pass.
 
 ---
@@ -1528,7 +1528,7 @@ go test ./internal/ledger -race -count=1
 way to force execution. **Mandatory after any change to the database.** On
 5 August the constraint was dropped, nothing in Go changed, and `go test`
 cheerfully reprinted the previous green result — a false pass that briefly looked
-like the `ALTER TABLE` hadn't worked. `Notes.md` §10.
+like the `ALTER TABLE` hadn't worked. `Notes.md` section 10.
 
 (`go clean -testcache` wipes the cache entirely. Heavier than needed; `-count=1`
 is the per-run answer.)
@@ -1659,12 +1659,12 @@ Notes:
   has an empty response body. Decision 0002.
 - The `23505` branch calls `tx.Rollback()` explicitly *before* querying on `db`,
   even though a deferred `Rollback` already exists. Both reasons are in
-  `Notes.md` §5: the transaction is poisoned, and holding it would leak a pool
+  `Notes.md` section 5: the transaction is poisoned, and holding it would leak a pool
   connection while asking for a second one.
 - The signature returns the body rather than the id, so the JSON is built in one
   place. Decision 0003.
 - The bool is `false` on a first write, `true` on a replay, and `false` on every
-  error path. Decision 0005 — and see §28 for why the error path is `false`
+  error path. Decision 0005 — and see section 28 for why the error path is `false`
   despite being on the replay branch.
 - **Nothing in this function enforces idempotency.** Measured on 5 August: with
   the `UNIQUE` constraint dropped and this code unchanged, fifty concurrent calls
@@ -1677,10 +1677,10 @@ Worth keeping, because each has a general lesson:
 
 | bug | lesson |
 |---|---|
-| `errors.As(err, pgErr)` | out-parameters need the **address** (§11) |
+| `errors.As(err, pgErr)` | out-parameters need the **address** (section 11) |
 | `SELECT ... RETURNING` | `RETURNING` belongs to `INSERT`/`UPDATE`/`DELETE`, not `SELECT` |
 | re-querying on `tx` after failure | a failed transaction returns `25P02` for everything until rollback |
-| `return "could not begin", err` | on failure, every non-error return is its **zero value** (§8) |
+| `return "could not begin", err` | on failure, every non-error return is its **zero value** (section 8) |
 | `return bodyJSON, true, nil` on the first write | a bool that is `true` on both paths is a constant, and carries no information |
 
 ---
@@ -1744,7 +1744,7 @@ srv.handleCreateTransfer         // a method VALUE — not called
 The second form matters. `srv.handleCreateTransfer` with no parentheses is a
 *value*: a function already bound to that particular `srv`, which can be stored
 in a variable or passed to something else. That is exactly what registering a
-route does (§26), and it is why the mux line has no `()` on the handler.
+route does (section 26), and it is why the mux line has no `()` on the handler.
 
 ### Constructors are a convention, not a feature
 
@@ -1765,7 +1765,7 @@ after the thing it constructs.
 
 ### Why the receiver is a pointer here
 
-Same reasons as §23. `Server` holds a pool, of which there should be exactly one,
+Same reasons as section 23. `Server` holds a pool, of which there should be exactly one,
 so copying it per call would be wrong the moment the struct gains mutable state.
 Value receivers are fine for small immutable types; pointer receivers are the
 default for anything holding a resource.
@@ -1804,7 +1804,7 @@ the pool.
 
 ## 23. Pointers — when something is one, and why
 
-Start from §8: **every argument is copied.** A pointer is therefore never
+Start from section 8: **every argument is copied.** A pointer is therefore never
 decoration; it is there because copying would be wrong. Three reasons, in rough
 order of how often they apply.
 
@@ -1822,7 +1822,7 @@ hand over a copy and the write lands nowhere.
 **2. The value *is* a shared resource, and a copy would be a second one.**
 
 `*sql.DB` is the clearest case — it's a pool with internal locking, and copying it
-gives you two pools that don't know about each other (§14). `*sync.WaitGroup` is
+gives you two pools that don't know about each other (section 14). `*sync.WaitGroup` is
 the same: copy it and your goroutines decrement a different counter than `Wait`
 is watching.
 
@@ -1839,7 +1839,7 @@ func handle(w http.ResponseWriter, r *http.Request)
 
 That asymmetry is the thing that makes pointers look arbitrary, and it isn't.
 `http.ResponseWriter` is an **interface**, and an interface value already contains
-a pointer in its data half (§10). `*http.ResponseWriter` would be a pointer to a
+a pointer in its data half (section 10). `*http.ResponseWriter` would be a pointer to a
 pointer and is essentially always a bug.
 
 Same for `error`, `http.Handler`, and every other interface. **No star on an
@@ -1927,7 +1927,7 @@ ASCII is one byte per character; anything else isn't. `"café"` is 4 characters
 and **5 bytes**.
 
 So `len(s)` counts bytes, and `s[0]` yields a byte, not a character. That is what
-`rune` (§16) is for — one Unicode code point. Ranging over a string yields runes;
+`rune` (section 16) is for — one Unicode code point. Ranging over a string yields runes;
 indexing yields bytes.
 
 Doesn't bite here — the JSON is ASCII — but it's why Go has three things
@@ -2043,7 +2043,7 @@ matter.
 
 ### Every request gets its own goroutine
 
-`net/http` runs each request concurrently (§17). Fifty simultaneous POSTs are
+`net/http` runs each request concurrently (section 17). Fifty simultaneous POSTs are
 fifty goroutines, each blocking on its own `InsertTransfer` — which is the
 production version of what the concurrency test builds by hand. Handler code is
 written as if it were alone; the shared `*sql.DB` is safe for exactly this.
@@ -2130,7 +2130,7 @@ client mistake, so 400, and no log line: a typo'd URL isn't a server event.
 
 `Routes()` returns the interface, not `*http.ServeMux`. `main` never learns which
 router is involved, so it could be swapped, or wrapped in logging middleware,
-without touching the caller. No star, because it's an interface (§23).
+without touching the caller. No star, because it's an interface (section 23).
 
 ### Wiring it in `main`
 
@@ -2145,12 +2145,12 @@ if err := http.ListenAndServe(":8080", srv.Routes()); err != nil {
 
 - `srv.Routes()` **is** called — parens — because you want the table it builds.
 - `s.handleCreateTransfer` inside `Routes` is **not** called — no parens — because
-  you want the function itself (§22).
+  you want the function itself (section 22).
 - `ListenAndServe` **blocks forever**. It is the last line for a reason, and only
   returns if the server dies, which is why it's still error-checked.
 - `":8080"` binds all interfaces; `"localhost:8080"` would bind loopback only.
 
-`main` now does exactly what §1 says it should: read config, open the database,
+`main` now does exactly what section 1 says it should: read config, open the database,
 start the server.
 
 **What this version lacks:** graceful shutdown. Ctrl-C kills in-flight requests.
@@ -2193,7 +2193,7 @@ if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 ```
 
 - `var req`, then `&req` — `Decode` writes into your variable, so it needs the
-  address (§23). `var` because there's nothing to infer from.
+  address (section 23). `var` because there's nothing to infer from.
 - `NewDecoder(r.Body).Decode` rather than `json.Unmarshal`, which would need the
   whole body read into memory first. For four fields it makes no difference; it's
   the idiom because request bodies aren't always small.
@@ -2338,7 +2338,7 @@ The consequence is the worst kind: a failed `SUM` returns `0, true, nil`, and th
 handler reports a balance of zero on a database error. Not a crash — a wrong
 answer, delivered confidently.
 
-**Every fallible call gets its own check** (§9) means *every* one, including the
+**Every fallible call gets its own check** (section 9) means *every* one, including the
 second and third in the same function.
 
 ### "Not found" is not an error
@@ -2362,7 +2362,7 @@ Why not `errors.Is` in the handler: it would make `httpapi` import
 Why not `if t.ID == 0`: zero is also what you get from a field never scanned, a
 NULL column, or an unpopulated struct. The signal would be indistinguishable from
 an accident — the same objection as matching on an error's message text instead
-of its SQLSTATE (§11). It also depends silently on ids being `GENERATED ALWAYS AS
+of its SQLSTATE (section 11). It also depends silently on ids being `GENERATED ALWAYS AS
 IDENTITY` starting at 1.
 
 **Don't reconstruct downstream what was known upstream.** The store saw
@@ -2391,7 +2391,7 @@ if err != nil {
 ```
 
 Detailed to you, opaque to them — the raw error can name tables, columns, or a
-connection string. `%v` not `%w`, because you're printing (§12).
+connection string. `%v` not `%w`, because you're printing (section 12).
 
 Use one message for every 500 in the package. `"database error"` in one handler
 and `"internal error"` in another tells a client which subsystem failed, which is
@@ -2416,7 +2416,7 @@ if !allowedCurrencies[req.Currency] {
 }
 ```
 
-This works because of zero values (§4). **Reading a missing key doesn't error or
+This works because of zero values (section 4). **Reading a missing key doesn't error or
 panic** — it returns the value type's zero, and for `bool` that's `false`. So
 `allowedCurrencies["xyz"]` is `false` and `!false` is `true`.
 
@@ -2434,7 +2434,7 @@ legitimate stored value. For a set, it isn't.
 
 ### `var` at package level
 
-`:=` only works inside a function (§7). Declaring it at package level also builds
+`:=` only works inside a function (section 7). Declaring it at package level also builds
 the map once rather than per request.
 
 ### `map[string]struct{}`
@@ -2455,14 +2455,14 @@ Decision 0007.
 ---
 
 > Paste everything below this line at the **end** of `docs/Learning/Go.md`,
-> after §29. Sections 1–29 are unchanged, which is why this is a fragment
+> after section 29. Sections 1–29 are unchanged, which is why this is a fragment
 > rather than a full file — Go.md only grows at the bottom.
 
 ---
 
 ## 30. Reading many rows — cursors, and returning a set
 
-§14 covered `QueryRow` (exactly one row) and `Exec` (none). The third shape is
+section 14 covered `QueryRow` (exactly one row) and `Exec` (none). The third shape is
 `Query`, for when the answer is a set whose size you don't know in advance.
 
 ```go
@@ -2524,17 +2524,17 @@ result set returns a short slice with a **nil error**: reconcile reports two
 broken transfers when there were nine, or reports a clean ledger having never
 read it.
 
-Same failure family as §28's assigned-and-never-checked `err` — not a crash, a
+Same failure family as section 28's assigned-and-never-checked `err` — not a crash, a
 wrong answer delivered confidently. Worse here, because the wrong answer is
 "everything is fine."
 
 ### `defer rows.Close()`
 
 An open cursor holds a connection out of the pool, exactly as an open transaction
-does (`Notes.md` §7). Leak enough and the next query waits forever with nothing
+does (`Notes.md` section 7). Leak enough and the next query waits forever with nothing
 in the logs.
 
-Placed immediately after the error check, for §13's reason: `rows` is nil if
+Placed immediately after the error check, for section 13's reason: `rows` is nil if
 `Query` failed, and putting the `defer` on the very next line makes an early
 `return` between the two impossible by construction.
 
@@ -2547,7 +2547,7 @@ Placed immediately after the error check, for §13's reason: `rows` is nil if
 return nil, fmt.Errorf(...)
 ```
 
-Not `[]int64{-1}`, not `[]Discrepancy{}`. §8's rule unchanged: on failure every
+Not `[]int64{-1}`, not `[]Discrepancy{}`. section 8's rule unchanged: on failure every
 non-error return is its zero value, and for a slice that is `nil`.
 
 A sentinel like `-1` would be the slice version of `return "could not begin", err`
@@ -2563,7 +2563,7 @@ distinguishes them.
 
 ### Returning a set: slice of structs
 
-Two values per result and only one element type available. §4's answer:
+Two values per result and only one element type available. section 4's answer:
 
 ```go
 type Discrepancy struct {
@@ -2573,12 +2573,12 @@ type Discrepancy struct {
 ```
 
 Scan straight into the fields — `&d.TransferID` is the address of a field, no
-different from the address of a plain variable (§14). `append` then copies the
+different from the address of a plain variable (section 14). `append` then copies the
 struct into the slice, so reusing one `d` across iterations would not corrupt
 earlier elements; declaring it inside the loop is tidiness, not correctness.
 
 **Exported fields**, because `cmd/reconcile` is a different package and has to
-read them to print them (§2). The type is exported for the same reason — unlike
+read them to print them (section 2). The type is exported for the same reason — unlike
 `transferResponse`, which nothing outside `package ledger` names.
 
 **One field is not a struct.** `TransfersWithoutEntries` returns `[]int64`. A
@@ -2589,7 +2589,7 @@ site a longer expression. Add the struct when a second field appears.
 
 `map[int64]int64` fits the id-to-sum case exactly, and is wrong:
 
-**Go randomises map iteration order deliberately** (§5). Not "unspecified" —
+**Go randomises map iteration order deliberately** (section 5). Not "unspecified" —
 actively randomised at the start of every `range`, so that nobody can accidentally
 depend on an order that a future runtime change would break.
 

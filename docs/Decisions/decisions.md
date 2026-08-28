@@ -348,7 +348,7 @@ rather than tested.
 This turned out to be true in a second place as well. With the `UNIQUE`
 constraint on the table, `transferCount` can *never* exceed 1 no matter how
 broken the Go code is — the database refuses. Seeing that assertion fire at all
-required dropping the constraint. Recorded in `docs/Learning/Notes.md` §10.
+required dropping the constraint. Recorded in `docs/Learning/Notes.md` section 10.
 
 ## What it costs
 
@@ -532,7 +532,7 @@ must not contain is `sql.ErrNoRows` or anything from `pgconn`.
 
 The tempting shortcut is `if t.ID == 0` in the handler. Rejected for the same
 reason as matching on an error's message text instead of its SQLSTATE
-(`Go.md` §11).
+(`Go.md` section 11).
 
 Zero is what you get from a row that wasn't found — and also from a field that
 was never scanned, a NULL column, or a struct nobody populated. The signal is
@@ -640,7 +640,7 @@ are independently writable and a constraint on one says nothing about the others
 
 ## Why the constraint cannot be the only one
 
-Obvious, and already measured. `Notes.md` §10, experiment 2: correct Go, dropped
+Obvious, and already measured. `Notes.md` section 10, experiment 2: correct Go, dropped
 constraint, fifty duplicate transfers and not one error. The application only
 ever handled the *rejection*; it never produced one.
 
@@ -657,7 +657,7 @@ a usable answer.
 
 ## Why the duplication is the safe kind
 
-`Notes.md` §6 says the principle is not "never duplicate" but **one fact, one
+`Notes.md` section 6 says the principle is not "never duplicate" but **one fact, one
 authoritative home**. The database is unambiguously the authority here, and that
 settles which direction drift can go.
 
@@ -719,7 +719,7 @@ and which is not sufficient, as the drift above demonstrates.
 
 **Status:** verified 6 August. Both checks observed firing against deliberately
 corrupted data and staying silent against clean data, with the exit code checked
-at both values. `Notes.md` §11. Test 4 automates this.
+at both values. `Notes.md` section 11. Test 4 automates this.
 
 ## The decision
 
@@ -764,7 +764,7 @@ row asserting that $5 moved, with no record of it moving, and a
 to zero" and "every transfer has a group" are separate statements, and a system
 can satisfy the first while violating the second.
 
-Confirmed rather than reasoned: run 4 in `Notes.md` §11 deleted both entries of a
+Confirmed rather than reasoned: run 4 in `Notes.md` section 11 deleted both entries of a
 transfer and produced exactly one line of output, from the second check. The
 first said nothing.
 
@@ -889,7 +889,7 @@ corrupted ledger.
 Worth noting what would and would not have caught it. Not the compiler, not
 `go vet`, and not a run against a healthy database, which exits 0 and looks
 exactly right. Only a run against a deliberately corrupted one can distinguish a
-working check from a constant — and §11 records a run where the corruption
+working check from a constant — and section 11 records a run where the corruption
 silently failed to apply and the output was indistinguishable from success.
 
 ## What it costs

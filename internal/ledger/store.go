@@ -52,6 +52,7 @@ func InsertTransfer(db *sql.DB, idempotencyKey string, currency string, amount i
 		idempotencyKey, currency, amount,
 	).Scan(&id, &createdAt)
 
+	//if the above query returns an error we first check if the error is 23505
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) && pgErr.Code == "23505" {
 		tx.Rollback()
