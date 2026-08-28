@@ -36,7 +36,7 @@ that.
 
 The test has been made to fail on purpose, twice and in two different ways, which
 is the only way to know it is wired to anything. Results in
-`docs/Learning/Notes.md` §10.
+`docs/Learning/Notes.md` 
 
 `reconcile` was verified the same way before anything was claimed about it: both
 checks observed firing against deliberately corrupted data and staying silent
