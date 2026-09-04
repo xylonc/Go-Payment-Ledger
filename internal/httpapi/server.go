@@ -3,11 +3,12 @@ package httpapi
 import (
 	"database/sql"
 	"encoding/json"
-	"github.com/xylonc/Go-Payment-Ledger/internal/ledger"
 	"log"
 	"net/http"
 	"strconv"
 	"time"
+
+	"github.com/xylonc/Go-Payment-Ledger/internal/ledger"
 )
 
 // lowercase first letter since no one outside this package needs it
@@ -38,7 +39,7 @@ type balanceResponse struct {
 var allowedCurrencies = map[string]bool{
 	"SGD": true,
 	"USD": true,
-	"EUR": true,
+	"MYR": true,
 }
 
 func NewServer(db *sql.DB) *Server {
@@ -177,6 +178,5 @@ func (s *Server) handleGetBalance(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	w.Write(b)
-
 
 }
