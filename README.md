@@ -1,5 +1,7 @@
 # Go Payment Ledger
 
+![CI](https://github.com/xylonc/Go-Payment-Ledger/actions/workflows/ci.yml/badge.svg)
+
 A double-entry payments ledger over HTTP. Transfers are recorded as balanced
 movements, retries are safe, and the books can be checked for incoherence after
 the fact.
@@ -51,6 +53,11 @@ following, not one the database enforces. The handlers have no tests of their ow
 yet, and neither does `reconcile` — the automated coverage that exists is at the
 store layer.
 
+Every push and pull request runs in GitHub Actions against a fresh PostgreSQL:
+apply `0001_init.sql`, seed two accounts, run `TestConcurrentIdempotency` under
+`-race`, then run `reconcile` over the books the test just wrote. The run fails
+if any step does. The workflow is `.github/workflows/ci.yml`.
+
 ## Running it
 
 ```bash
@@ -62,6 +69,12 @@ go run ./cmd/ledger                    # starts the server on :8080
 go run ./cmd/reconcile                 # checks the books, exits 0 or 1
 go test ./... -race -count=1           # the concurrency test
 ```
+
+All three connect to `postgres:///ledger?host=/var/run/postgresql`, the local
+Unix socket, unless `DATABASE_URL` is set, in which case they use that instead.
+CI sets it to the throwaway database it starts for each run. The choice is made
+once, up front, with no fallback: a wrong `DATABASE_URL` fails to connect rather
+than quietly using the local database.
 
 `-count=1` is not decoration. Go caches test results and reasons only about
 source files, so a test whose real inputs live in Postgres will happily reprint a
@@ -209,7 +222,7 @@ everywhere — something actually broke. section 0006.
 ## What reconcile can and can't see
 
 `reconcile` runs two checks, prints what they find, and exits non-zero so CI can
-run it. It repairs nothing.
+act on it; CI runs it after the tests on every push. It repairs nothing.
 
 The first looks for transfers whose entries don't sum to zero. The second looks
 for transfers with no entries at all — which the first structurally cannot see,
@@ -287,6 +300,11 @@ instants. One transaction around both would close that.
 more than the other two outstanding tests because one of those manual runs was
 already a false pass.
 
+CI running `reconcile` does not change this. CI only ever runs it against clean
+books, so it proves the command exits 0 on good data and says nothing about bad
+data: a `reconcile` broken to always exit 0 would pass CI just the same. Test 4
+needs to corrupt the books on purpose and assert a non-zero exit.
+
 **`reconcile` scans both tables in full** with no index support and no time
 window. Fine at this size, and it's deliberately not in the request path. At
 volume it would need scoping, which raises the unanswered question of whether
@@ -322,8 +340,9 @@ gaps.
 
 The test writes to the development database and never cleans up. One transfer and
 two entries accumulate per run, and assertions are scoped by idempotency key
-rather than counting the whole table. A throwaway database per run is the real
-answer and isn't built here. Reasoning: `docs/Decisions/decisions.md` section 0004.
+rather than counting the whole table. CI already gets a throwaway database per
+run; locally the test still writes into the development database, and doing the
+same there isn't built. Reasoning: `docs/Decisions/decisions.md` section 0004.
 
 ## Not included
 
@@ -343,7 +362,9 @@ internal/ledger/     store.go      — the transfer write, replay path, and read
                      reconcile.go  — the two invariant checks
                      store_test.go — the 50-goroutine concurrency test
 internal/httpapi/    server.go     — handlers, routes, request validation
+internal/config/     config.go     — picks the database address: DATABASE_URL or the local socket
 migrations/          plain SQL, applied with psql
+.github/workflows/   ci.yml        — the CI run: fresh Postgres, migrate, seed, test, reconcile
 docs/Decisions/      numbered design decisions
 docs/Learning/       notes on Go and on the ledger's own concepts
 docs/Architecture/   the shape of the whole thing
