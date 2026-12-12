@@ -8,10 +8,11 @@ import (
 	"time"
 
 	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/xylonc/Go-Payment-Ledger/internal/config"
 )
 
 func TestConcurrentIdempotency(t *testing.T) {
-	db, err := sql.Open("pgx", "postgres:///ledger?host=/var/run/postgresql")
+	db, err := sql.Open("pgx", config.DatabaseURL())
 	if err != nil {
 		t.Fatalf("open database: %v", err)
 	}
