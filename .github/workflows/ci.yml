@@ -1,0 +1,45 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: ledger
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      DATABASE_URL: postgres://postgres:postgres@localhost:5432/ledger
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Apply schema
+        run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f migrations/0001_init.sql
+
+      - name: Seed two SGD accounts
+        run: psql "$DATABASE_URL" -c "INSERT INTO accounts (currency) VALUES ('SGD'), ('SGD');"
+
+      - name: Store tests under the race detector
+        run: go test -race ./...
+
+      - name: Reconcile the books the tests just wrote
+        run: go run ./cmd/reconcile

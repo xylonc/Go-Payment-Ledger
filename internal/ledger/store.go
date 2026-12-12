@@ -96,7 +96,11 @@ func InsertTransfer(db *sql.DB, idempotencyKey string, currency string, amount i
 			return "", false, fmt.Errorf("insert entry for account %d: %w", entry.AccountID, err)
 		}
 	}
+	//exec returns (sql.result,error) , sql.result has LastInsertID() and RowsAffected()
+	//dont need either so we leave it as _
 
+	//this inserts the JSON we built inside because we could not create it as we created the 
+	//transfer row 
 	if _, err := tx.Exec(`
 		UPDATE transfers SET response_body = $1 WHERE id = $2`,
 		bodyJSON, id,

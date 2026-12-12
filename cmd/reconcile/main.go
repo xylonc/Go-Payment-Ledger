@@ -7,11 +7,12 @@ import (
 
 	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/xylonc/Go-Payment-Ledger/internal/ledger"
+	"github.com/xylonc/Go-Payment-Ledger/internal/config"
 
 )
 
 func main() {
-	db, err := sql.Open("pgx", "postgres:///ledger?host=/var/run/postgresql")
+	db, err := sql.Open("pgx", config.DatabaseURL())
 	if err != nil {
 		log.Fatal(err)
 	}
